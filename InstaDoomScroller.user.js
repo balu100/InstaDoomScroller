@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.11
+// @version      12.0.12
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.11";
+  const VERSION = "12.0.12";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -1480,6 +1480,21 @@
     return null;
   }
 
+  function sameVideoPreview(video, image, v, r) {
+    if (video.tagName !== "VIDEO" || image.tagName !== "IMG" ||
+        !image.closest('[aria-hidden="true"]')) return false;
+    const overlap = Math.max(0, Math.min(v.right, r.right) - Math.max(v.left, r.left)) *
+      Math.max(0, Math.min(v.bottom, r.bottom) - Math.max(v.top, r.top));
+    if (overlap < Math.max(v.width * v.height, r.width * r.height) * 0.80) return false;
+    // A same-size accessibility-hidden image only counts as a preview when
+    // both layers are contained by a bounded, single-video player subtree.
+    for (let scope = video.parentElement, depth = 1; scope && depth <= 12; depth++, scope = scope.parentElement) {
+      if (scope.matches(SIDE_PANE_BOUNDARY) || scope.querySelectorAll("video").length !== 1) break;
+      if (scope.contains(image)) return true;
+    }
+    return false;
+  }
+
   function dangerousAdLabel(reel, trace = null) {
     const anchor = reelAnchor(reel), frame = reel?.visibility?.rect;
     if (!anchor || !frame || !isReelsPage() || document.hidden ||
@@ -1514,7 +1529,12 @@
       const r = other.getBoundingClientRect();
       if (r.height < 240 || r.width < 135 || !fits(match.glyph, r)) continue;
       if ((rectVisibility(other, clips)?.ratio || 0) >= 0.35) {
+        if (sameVideoPreview(anchor, other, frame, r)) {
+          trace?.note("Dangerous badge", "Ignored an accessibility-hidden preview of the active video");
+          continue;
+        }
         trace?.note("Dangerous badge", "Another visible media card fits the same badge");
+        trace?.note("Dangerous badge conflict", adDiagnosticTag(other) + " • " + adDiagnosticRect(r));
         return null;
       }
     }
