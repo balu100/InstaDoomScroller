@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.0
+// @version      12.0.1
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.0";
+  const VERSION = "12.0.1";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -43,6 +43,8 @@
   const NAVIGATION_WAIT_MS = 2600;
   const URL_LOAD_WAIT_MS = 20000;
   const NAVIGATION_STABLE_MS = 350;
+  const REPLAY_CHAIN_LIMIT = 6;
+  const REPLAY_GESTURE_MS = 2400;
   const UI_ROOT_ID = "insta-doom-scroller";
 
   const DEFAULT_CFG = {
@@ -101,6 +103,14 @@
   let visitedOrder = [];
   let visitedCodes = new Set();
   let currentReel = null;
+  let completedOrder = [];
+  let completedCodes = new Set();
+  const encounteredIds = new Set();
+  let completedMedia = new WeakMap();
+  let replayVisit = null;
+  let freshArrival = null;
+  let manualGesture = null;
+  let touchStart = null;
   let actionsRevision = 0;
   let retryAfterAt = 0;
   let runtimeError = null;
@@ -154,6 +164,7 @@
     restored: false,
     createdAt: 0,
     failure: null,
+    replayChain: null,
   };
 
   function log(...args) {
@@ -550,6 +561,10 @@
       ? saved.visited.filter(code => typeof code === "string" && CODE_RE.test(code)).slice(-VISITED_MAX_CODES)
       : [];
     visitedCodes = new Set(visitedOrder);
+    completedOrder = Array.isArray(saved.completed)
+      ? saved.completed.filter(code => typeof code === "string" && CODE_RE.test(code)).slice(-VISITED_MAX_CODES)
+      : [];
+    completedCodes = new Set(completedOrder);
     lastActiveCode = CODE_RE.test(saved.lastActiveCode || "") ? saved.lastActiveCode : null;
   }
 
@@ -561,6 +576,7 @@
       paths: Object.fromEntries(queuePaths),
       failedUntil: Object.fromEntries(failedQueueUntil),
       visited: visitedOrder,
+      completed: completedOrder,
       lastActiveCode,
     });
   }
@@ -572,9 +588,17 @@
     failedQueueUntil = new Map();
     visitedOrder = [];
     visitedCodes = new Set();
+    completedOrder = [];
+    completedCodes = new Set();
+    encounteredIds.clear();
+    completedMedia = new WeakMap();
+    replayVisit = null;
+    freshArrival = null;
+    manualGesture = null;
+    if (navigation.replayChain) cancelNavigation("Replay history cleared");
     lastActiveCode = null;
     persistQueueSession();
-    recordAction("Queue and visited history cleared");
+    recordAction("Queue and playback history cleared");
     updateUI();
   }
 
@@ -801,6 +825,7 @@
     navigation.candidateSince = 0;
     navigation.targetCode = null;
     navigation.restored = false;
+    navigation.replayChain = null;
     try { sessionStorage.removeItem(PENDING_NAV_KEY); } catch {}
     if (message) statusText = message;
     updateUI();
@@ -835,6 +860,10 @@
 
   function failNavigation(message) {
     navigation.failure = message;
+    if (navigation.replayChain && differentCard(currentReel)) {
+      freshArrival = newVisitSample(currentReel, nearTail(currentReel));
+      clearCompletionFlags(currentReel);
+    }
     if (navigation.method === "url" && queuePaths.has(navigation.targetCode)) {
       failedQueueUntil.set(navigation.targetCode, Date.now() + 90000);
       persistQueueSession();
@@ -845,11 +874,41 @@
   }
 
   function confirmNavigation(reel) {
+    const chain = navigation.replayChain;
+    if (chain && !chain.moved) {
+      incrementStat("autoNextEnd");
+      activeTracker.lastEndCountedId = chain.origin;
+      chain.moved = true;
+    }
+    if (chain && chain.remaining > 0 && ["scroll", "button"].includes(navigation.method) &&
+        hasCompletedIdentity(reel) && !chain.seen.has(reel.id) &&
+        !automationBlockReason(reel, "end") && cfg.enabled && cfg.nextOnEnd) {
+      // Only chain across proven, adjacent completed cards. Never guess a distant URL
+      // or issue a second input until this one settled on a ready Reel.
+      chain.seen.add(reel.id);
+      chain.remaining--;
+      navigation.startId = reel.id;
+      navigation.startCode = reel.code;
+      navigation.startVideo = reel.video;
+      navigation.startSrc = reel.src;
+      navigation.methods = navigationMethodsForMode(cfg.nextMode).filter(method => method === "scroll" || method === "button");
+      navigation.index = 0;
+      navigation.state = "advancing";
+      navigation.candidateId = null;
+      navigation.settleUntil = 0;
+      navigation.reason = "past a finished Reel";
+      runNextNavigationAttempt();
+      return;
+    }
+    if (chain) {
+      freshArrival = newVisitSample(reel, nearTail(reel));
+      clearCompletionFlags(reel);
+    }
     if (navigation.type === "manual") incrementStat("manualNext");
     else if (navigation.type === "long" && activeTracker.lastLongCountedId !== navigation.startId) {
       incrementStat("skippedLong");
       activeTracker.lastLongCountedId = navigation.startId;
-    } else if (navigation.type === "end" && activeTracker.lastEndCountedId !== navigation.startId) {
+    } else if (navigation.type === "end" && !chain && activeTracker.lastEndCountedId !== navigation.startId) {
       incrementStat("autoNextEnd");
       activeTracker.lastEndCountedId = navigation.startId;
     }
@@ -969,7 +1028,7 @@
     }
 
     const now = Date.now();
-    if (!manual && (now - lastActionAt < cfg.cooldownMs || now < retryAfterAt)) return false;
+    if (!manual && (now - lastActionAt < cfg.cooldownMs || now < retryAfterAt || manualGesture?.until > now || touchStart?.until > now)) return false;
     const reel = getActiveReel();
     if (!reel || (expectedReel && (reel.video !== expectedReel.video ||
         reel.id !== expectedReel.id || reel.src !== expectedReel.src))) return false;
@@ -983,10 +1042,23 @@
       }
     }
 
+    const continuingReplay = !manual && type === "end" && sameVisit(replayVisit, reel) && replayVisit.finished;
+    navigation.replayChain = continuingReplay ? {
+      origin: reel.id, remaining: REPLAY_CHAIN_LIMIT, moved: false,
+      seen: new Set([reel.id]),
+    } : null;
+    if (manual || continuingReplay) {
+      replayVisit = null;
+      freshArrival = null;
+      manualGesture = null;
+      clearCompletionFlags(reel);
+    }
+
     lastActionAt = now;
     persistControls();
     navigation.state = "advancing";
-    navigation.methods = navigationMethodsForMode(cfg.nextMode);
+    navigation.methods = navigationMethodsForMode(cfg.nextMode)
+      .filter(method => !continuingReplay || method === "scroll" || method === "button");
     navigation.index = 0;
     navigation.settleUntil = 0;
     navigation.reason = reason;
@@ -1017,10 +1089,12 @@
   function automationBlockReason(reel, type = "long") {
     if (cfg.foregroundOnly && document.hidden) return "Background tab";
     if (sessionControl.pausedUntil > Date.now()) return "Automation paused";
+    if (touchStart?.until > Date.now() || manualGesture?.until > Date.now()) return "Manual scrolling";
     if (!reel) return "Waiting for video";
     const playback = videoPlayback.get(reel.video);
     if (reel.video.seeking || playback?.userSeekUntil > Date.now()) return "Seeking";
     if (cfg.respectPaused && reel.video.paused && !reel.video.ended) return "Video paused";
+    if (type === "long" && sameVisit(replayVisit, reel)) return "Replaying this Reel";
     if (type === "long" && sessionControl.protectedId === reel.id) return "Watching in full";
     if (!cfg.pauseOnDialogs) return null;
     const active = deepActiveElement();
@@ -1040,6 +1114,182 @@
 
   function isLongSkipExempt(reel) {
     return Boolean(reel?.owner && exemptAccounts().has(reel.owner));
+  }
+
+  function sameVisit(visit, reel) {
+    return Boolean(visit && reel && visit.video === reel.video && visit.src === reel.src && visit.id === reel.id);
+  }
+
+  function newVisitSample(reel, requireRestart = false) {
+    return { video: reel.video, src: reel.src, id: reel.id, code: reel.code, time: reel.currentTime,
+      sampledAt: Date.now(), advanced: 0, requireRestart, finished: false };
+  }
+
+  function clearCompletionFlags(reel) {
+    const playback = reel && videoPlayback.get(reel.video);
+    if (playback) Object.assign(playback, { pendingEnd: false, pendingLoop: false });
+    if (endProbe.video === reel?.video) resetEndProbe();
+  }
+
+  function nearTail(reel) {
+    return reel.video.ended || (reel.duration > 0 &&
+      reel.currentTime >= reel.duration - Math.min(1, reel.duration * 0.20));
+  }
+
+  function sampleVisit(visit, reel) {
+    if (!sameVisit(visit, reel)) return;
+    const now = Date.now();
+    const previous = visit.time;
+    const elapsed = Math.max(0, (now - visit.sampledAt) / 1000);
+    visit.time = reel.currentTime;
+    visit.sampledAt = now;
+    if (reel.video.seeking || videoPlayback.get(reel.video)?.userSeekUntil > now) return;
+    if (visit.requireRestart) {
+      // A retained near-end frame must not count as a new playthrough. Arm
+      // again only after the player returns to the start of this Reel.
+      if (!reel.video.paused && !reel.video.ended && reel.duration > 0 &&
+          reel.currentTime <= Math.min(0.75, reel.duration * 0.2)) visit.requireRestart = false;
+      return;
+    }
+    const gain = reel.currentTime - previous;
+    const rate = Math.max(0.1, reel.video.playbackRate || 1);
+    if (!reel.video.paused && !reel.video.ended && elapsed > 0 && elapsed <= 3 &&
+        gain > 0 && gain <= elapsed * rate + 0.2) visit.advanced += gain;
+  }
+
+  function rememberEncounter(reel) {
+    encounteredIds.add(reel.id);
+    if (encounteredIds.size > VISITED_MAX_CODES) encounteredIds.delete(encounteredIds.values().next().value);
+  }
+
+  function observeManualReturn(reel) {
+    if (replayVisit && !sameVisit(replayVisit, reel)) {
+      if (reel && (reel.video === replayVisit.video && reel.id === replayVisit.id ||
+          reel.code && replayVisit.code === reel.code)) {
+        replayVisit = newVisitSample(reel, nearTail(reel));
+        clearCompletionFlags(reel);
+      } else if (reel && reel.video.readyState >= 2 && reel.visibility.ratio >= 0.5) replayVisit = null;
+    }
+    if (freshArrival && !sameVisit(freshArrival, reel) && reel?.visibility.ratio >= 0.5) {
+      freshArrival = reel.video === freshArrival.video || (reel.code && reel.code === freshArrival.code)
+        ? newVisitSample(reel, nearTail(reel)) : null;
+    }
+    if (!manualGesture) return;
+    if (manualGesture.until <= Date.now()) {
+      manualGesture = null;
+      return;
+    }
+    if (!reel || (!reel.code && !reel.src) || reel.id === manualGesture.from || reel.visibility.ratio < 0.5) return;
+    const earlier = encounteredIds.has(reel.id) || Boolean(reel.code && visitedCodes.has(reel.code));
+    if (manualGesture.up && earlier) {
+      replayVisit = newVisitSample(reel, nearTail(reel));
+      freshArrival = null;
+      clearCompletionFlags(reel);
+      recordAction("Manually returned to an earlier Reel; waiting for fresh playback");
+    }
+    manualGesture = null;
+  }
+
+  function isFeedInput(event) {
+    if (!event.isTrusted || !isReelsPage() || !cfg.enabled || document.hidden || !currentReel) return false;
+    const path = event.composedPath();
+    const dialog = path[0]?.closest?.('[role="dialog"]');
+    return !path.includes(ui.root) && !isEditableTarget(path[0]) && (!dialog || dialog.contains(currentReel.video));
+  }
+
+  function recordManualNavigation(event, up, from = currentReel?.id) {
+    if (!from || !isFeedInput(event)) return;
+    const now = Date.now();
+    const original = manualGesture?.until > now && manualGesture.up === up ? manualGesture.from : from;
+    manualGesture = { up, from: original, until: now + REPLAY_GESTURE_MS };
+    if (navigation.state !== "loading") cancelNavigation("Manual scrolling");
+    clearCompletionFlags(currentReel);
+  }
+
+  function noteManualNavigation(event) {
+    if (event.type === "touchcancel") { touchStart = null; return; }
+    if (!isFeedInput(event)) {
+      if (event.type === "touchend") touchStart = null;
+      return;
+    }
+    if (event.type === "wheel") {
+      if (!event.ctrlKey && Math.abs(event.deltaY) > Math.max(2, Math.abs(event.deltaX))) recordManualNavigation(event, event.deltaY < 0);
+    } else if (event.type === "keydown") {
+      if (!event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowUp", "PageUp", "ArrowDown", "PageDown"].includes(event.key)) {
+        recordManualNavigation(event, event.key === "ArrowUp" || event.key === "PageUp");
+      }
+    } else if (event.type === "touchstart") {
+      const touch = event.touches.length === 1 ? event.touches[0] : null;
+      touchStart = touch ? { x: touch.clientX, y: touch.clientY, identifier: touch.identifier, from: currentReel.id,
+        until: Date.now() + 15000 } : null;
+    } else if (event.type === "touchmove" || event.type === "touchend") {
+      const start = touchStart;
+      if (event.type === "touchend") touchStart = null;
+      const touch = start && [...event.changedTouches].find(item => item.identifier === start.identifier);
+      if (touch) {
+        const dy = touch.clientY - start.y;
+        if (Math.abs(dy) >= 24 && Math.abs(dy) > Math.abs(touch.clientX - start.x)) recordManualNavigation(event, dy > 0, start.from);
+      }
+    } else if (event.type === "click") {
+      const button = event.composedPath()[0].closest?.('button, [role="button"]');
+      const icon = button?.querySelector("svg[aria-label], svg title");
+      if (!button) return;
+      const labels = [button.getAttribute("aria-label"), button.title, icon?.getAttribute("aria-label"), icon?.textContent];
+      if (labels.some(label => /^(?:previous\s+(?:reel|video)|előző\s+(?:reel|videó))$/i.test(label?.trim() || ""))) {
+        recordManualNavigation(event, true);
+      }
+    }
+  }
+
+  function hasCompletedIdentity(reel) {
+    const observed = completedMedia.get(reel.video);
+    return Boolean(reel.code && reel.codeSource === "link" && completedCodes.has(reel.code)) ||
+      Boolean(reel.src && observed?.src === reel.src && observed.id === reel.id);
+  }
+
+  function rememberNaturalCompletion(reel, reason) {
+    if (hasCompletedIdentity(reel) || reason === "ended flag" || document.hidden) return;
+    const duration = reel.duration;
+    const played = reel.video.played;
+    if (!(duration > 0) || !played?.length) return;
+    const epsilon = Math.min(0.55, duration * 0.04);
+    let tail = 0, coverage = 0;
+    for (let i = 0; i < played.length; i++) {
+      const start = played.start(i), end = played.end(i);
+      if (start - tail > epsilon) return;
+      coverage += Math.max(0, end - Math.max(start, tail));
+      tail = Math.max(tail, end);
+    }
+    if (tail < duration - epsilon || coverage < duration - epsilon * 2) return;
+    // Keep an identical loaded media object usable in the current page; only
+    // unambiguous Reel permalinks enter session storage.
+    if (reel.src) completedMedia.set(reel.video, { src: reel.src, id: reel.id });
+    if (reel.code && reel.codeSource === "link") {
+      completedCodes.add(reel.code);
+      completedOrder.push(reel.code);
+      while (completedOrder.length > VISITED_MAX_CODES) completedCodes.delete(completedOrder.shift());
+      persistQueueSession();
+    }
+  }
+
+  function processCompletion(reel, reason) {
+    if (!reason || manualGesture?.until > Date.now() || touchStart?.until > Date.now()) return false;
+    const playback = videoPlayback.get(reel.video);
+    if (reel.video.seeking || playback?.userSeekUntil > Date.now()) return false;
+    const visit = sameVisit(replayVisit, reel) ? replayVisit : sameVisit(freshArrival, reel) ? freshArrival : null;
+    if (visit) {
+      const minimum = Math.min(0.65, reel.duration * 0.23);
+      if (!visit.finished && (reason === "ended flag" || visit.requireRestart ||
+          !(minimum > 0) || visit.advanced < minimum)) return false;
+      // Remember the fresh finish even when timed pause or a dialog blocks
+      // advancing now. Stale pre-visit ended flags still cannot set this flag.
+      visit.finished = true;
+    }
+    rememberNaturalCompletion(reel, reason);
+    if (!cfg.nextOnEnd || automationBlockReason(reel, "end")) return false;
+    if (reason === "ended event") playback.pendingEnd = true;
+    else playback.pendingLoop = true;
+    return true;
   }
 
   function resetEndProbe() {
@@ -1065,10 +1315,9 @@
     video.addEventListener("ended", () => {
       const active = getActiveReel();
       const playback = videoPlayback.get(video);
-      if (!cfg.enabled || !cfg.nextOnEnd || active?.video !== video || navigation.state !== "watching" ||
-          playback.mediaKey !== `${active.id}|${active.src}` || automationBlockReason(active, "end")) return;
-      videoPlayback.get(video).pendingEnd = true;
-      requestAdvance("ended event", "end", false, active);
+      if (!cfg.enabled || active?.video !== video || navigation.state !== "watching" ||
+          playback.mediaKey !== `${active.id}|${active.src}`) return;
+      if (processCompletion(active, "ended event")) requestAdvance("ended event", "end", false, active);
     });
     video.addEventListener("seeking", () => {
       const playback = videoPlayback.get(video);
@@ -1076,6 +1325,12 @@
         playback.userSeekUntil = Date.now() + 1800;
         playback.pendingEnd = false;
         playback.pendingLoop = false;
+        for (const visit of [replayVisit, freshArrival]) {
+          if (visit?.video !== video) continue;
+          visit.advanced = 0;
+          visit.finished = false;
+          visit.requireRestart = video.duration > 0 && video.currentTime >= video.duration - Math.min(1, video.duration * 0.20);
+        }
         if (endProbe.video === video) resetEndProbe();
         if (navigation.type !== "manual" && navigation.state !== "loading" && navigation.startVideo === video) cancelNavigation("Playback seek cancelled auto-next");
       }
@@ -1092,16 +1347,22 @@
       Object.assign(videoPlayback.get(video), { pendingEnd: false, pendingLoop: false });
     });
     video.addEventListener("timeupdate", () => {
-      if (!cfg.enabled || !cfg.nextOnEnd || currentReel?.video !== video || navigation.state !== "watching" ||
+      if (!cfg.enabled || currentReel?.video !== video || navigation.state !== "watching" ||
           (cfg.foregroundOnly && document.hidden) || (video.currentSrc || video.src || "") !== currentReel.src) return;
       const reelNow = { ...currentReel, currentTime: video.currentTime, duration: Number.isFinite(video.duration) ? video.duration : null };
       const reason = detectVideoEnd(reelNow);
-      if (!reason) return;
+      if (!reason) {
+        sampleVisit(replayVisit, reelNow);
+        sampleVisit(freshArrival, reelNow);
+        return;
+      }
       const active = getActiveReel();
-      if (active?.video !== video || active.id !== reelNow.id || active.src !== reelNow.src ||
-          automationBlockReason(active, "end")) return;
-      videoPlayback.get(video).pendingLoop = true;
-      requestAdvance(reason, "end", false, active);
+      if (active?.video !== video || active.id !== reelNow.id || active.src !== reelNow.src) return;
+      if (processCompletion(active, reason)) requestAdvance(reason, "end", false, active);
+      else {
+        sampleVisit(replayVisit, active);
+        sampleVisit(freshArrival, active);
+      }
     });
   }
 
@@ -1116,7 +1377,7 @@
   }
 
   function detectVideoEnd(reel) {
-    if (!cfg.nextOnEnd || !reel || reel.duration === null || reel.duration <= 0) return null;
+    if (!reel || reel.duration === null || reel.duration <= 0) return null;
     const { video, id, currentTime, duration } = reel;
     const now = Date.now();
     const playback = videoPlayback.get(video);
@@ -1203,6 +1464,9 @@
 
     if (!isReelsPage()) {
       currentReel = null;
+      replayVisit = null;
+      freshArrival = null;
+      manualGesture = null;
       cancelNavigation("Left Reels");
       resetEndProbe();
       activeTracker.wasCounting = false;
@@ -1212,6 +1476,9 @@
       return;
     }
     if (!cfg.enabled) {
+      replayVisit = null;
+      freshArrival = null;
+      manualGesture = null;
       activeTracker.wasCounting = false;
       currentReel = cfg.panelOpen || navigation.state !== "watching" ? getActiveReel() : null;
       if (navigation.state !== "watching") updateNavigation(currentReel);
@@ -1230,6 +1497,8 @@
       updateUI();
       return;
     }
+    observeManualReturn(reel);
+    if (reel?.video.readyState >= 2 && reel.visibility.ratio >= 0.5) rememberEncounter(reel);
     updateViewingStats(reel, delta);
     saveStats(false);
     refreshQueueIfStale();
@@ -1254,7 +1523,10 @@
     }
 
     const endReason = detectVideoEnd(reel);
-    if (endReason && !automationBlockReason(reel, "end")) videoPlayback.get(reel.video).pendingLoop = true;
+    if (!processCompletion(reel, endReason)) {
+      sampleVisit(replayVisit, reel);
+      sampleVisit(freshArrival, reel);
+    }
     const playback = videoPlayback.get(reel.video);
     const pendingEnd = cfg.nextOnEnd && (playback.pendingEnd || playback.pendingLoop);
     const blocked = automationBlockReason(reel, pendingEnd ? "end" : "long");
@@ -1273,7 +1545,10 @@
       requestAdvance(endReason || "completed playback", "end", false, reel);
       return;
     }
-    if (cfg.skipLong && isLong && reel.currentTime >= cfg.skipAfterSeconds && !isLongSkipExempt(reel)) {
+    // A resumed timestamp belongs to the old visit. Let an unfinished landing
+    // actually play the configured interval before the normal length rule runs.
+    const skipPosition = sameVisit(freshArrival, reel) ? freshArrival.advanced : reel.currentTime;
+    if (cfg.skipLong && isLong && skipPosition >= cfg.skipAfterSeconds && !isLongSkipExempt(reel)) {
       requestAdvance(`${reel.duration.toFixed(1)}s > ${cfg.maxSeconds}s`, "long", false, reel);
       return;
     }
@@ -1533,7 +1808,7 @@
     if (sessionControl.pausedUntil > Date.now()) return { kind: "paused", label: "Automation paused" };
     if (!reel) return { kind: "busy", label: "Waiting for video" };
     const blocked = automationBlockReason(reel);
-    if (blocked === "Watching in full") return { kind: "protected", label: blocked };
+    if (blocked === "Watching in full" || blocked === "Replaying this Reel") return { kind: "protected", label: blocked };
     if (blocked) return { kind: "paused", label: blocked };
     if (reel.video.readyState < 3 && !reel.video.ended) return { kind: "busy", label: "Buffering" };
     return { kind: "playing", label: reel.video.ended ? "Playback complete" : "Playing" };
@@ -1856,7 +2131,7 @@
       updateUI();
     });
     const clear = makeButton("Clear queue", "trash", "danger");
-    clear.addEventListener("click", event => requestConfirmation("Clear this tab's queue and visited history?", clearQueueSession, "Clear", event.currentTarget));
+    clear.addEventListener("click", event => requestConfirmation("Clear this tab's queue and playback history?", clearQueueSession, "Clear", event.currentTarget));
     const queueActions = element("div", "queue-actions");
     queueActions.append(refresh, clear);
     diagnostics.append(queueActions);
@@ -1924,7 +2199,8 @@
     setText(ui.pillMode, cfg.enabled ? mode : "off");
     setText(ui.pillProgress, warning ? (state.kind === "error" ? "Script error" : "Next failed") :
       state.kind === "busy" && navigation.state !== "watching" ? "Advancing…" :
-      !cfg.enabled ? "Off" : timedPause ? pauseLeft : state.kind === "paused" ? "Paused" : progressText);
+      !cfg.enabled ? "Off" : timedPause ? pauseLeft : state.kind === "paused" ? "Paused" :
+      state.label === "Replaying this Reel" ? "Replay" : progressText);
     setText(ui.pillWatched, stats.videosWatched);
     ui.pill.dataset.state = state.kind;
     ui.statusBlock.dataset.state = state.kind;
@@ -1936,6 +2212,7 @@
     setText(ui.status, state.label);
     setText(ui.statusTime, reel ? progressText.replace("/", " / ") : "");
     setText(ui.statusDetail, warning ? "Scroll down manually, or try Next now again." :
+      state.label === "Replaying this Reel" ? "Length skip paused for this Reel. Next when finished still applies." :
       timedPause ? "Resumes in " + pauseLeft :
       (reel?.owner ? "@" + reel.owner + " · " : "") + "Limit " + cfg.maxSeconds + "s · " + mode);
     setText(ui.modeHelp, NEXT_MODES[cfg.nextMode][1]);
@@ -2038,6 +2315,9 @@
   restoreQueueSession();
   restorePendingNavigation();
   window.addEventListener("keydown", handleHotkey, true);
+  for (const type of ["wheel", "keydown", "touchstart", "touchmove", "touchend", "touchcancel", "click"]) {
+    window.addEventListener(type, noteManualNavigation, { capture: true, passive: true });
+  }
   window.addEventListener("pointerdown", notePlaybackInteraction, true);
   window.addEventListener("pointerup", notePlaybackInteraction, true);
   window.addEventListener("keydown", notePlaybackInteraction, true);
@@ -2046,6 +2326,8 @@
     activeTracker.wasCounting = false;
     resetEndProbe();
     if (document.hidden) {
+      manualGesture = null;
+      touchStart = null;
       if (navigation.state !== "loading") cancelNavigation("Background tab");
       saveStats(true);
     }

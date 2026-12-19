@@ -18,6 +18,10 @@
 - **Pause automation** temporarily pauses automatic advances for **2, 5, or 15 minutes**. To keep it off until you turn it back on, use the panel’s on/off toggle.
 - **Statistics** shows session and lifetime watch time, Reels watched, skips and URL fallbacks. By default, watch time counts only while a Reel is playing in a visible tab. Stats stay in your browser.
 
+### Revisiting a Reel
+
+Scroll back to an earlier Reel to watch it again. The length rule won’t skip it, and an old end state won’t advance it. If **Next when finished** is on, a fresh finish resumes downward in the current feed. It can pass a short run of adjacent Reels it confirmed you finished in this session. It won’t skip a Reel it cannot confirm as finished. **Next now** still advances one Reel manually.
+
 ### How it moves to the next Reel
 
 | Next Reel method | What it tries |

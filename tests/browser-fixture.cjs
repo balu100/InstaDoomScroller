@@ -9,7 +9,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {chromium}=require('playwright');
 const source=fs.readFileSync(process.env.USERSCRIPT || path.join(__dirname,'..','InstaDoomScroller.user.js'),'utf8');
-const current='AAA00000001', following='BBB00000002', last='CCC00000003';
+const current='AAA00000001', following='BBB00000002', last='CCC00000003', fourth='DDD00000004', fifth='EEE00000005';
 const domain='https://www.instagram.com';
 let browser;
 before(async()=>{browser=await chromium.launch({...(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH}:{}),headless:true})});
@@ -17,10 +17,11 @@ after(async()=>{await browser?.close()});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 function markup(layout, code) {
   const others=[current,following,last].filter(k=>k!==code);
-  const items=layout==='deck'?[code,...others]:[code];
+  const isDeck=layout==='deck'||layout==='replay';
+  const items=isDeck?[code,...others,...(layout==='replay'?[fourth,fifth]:[])]:[code];
   const cards=items.map(k=>'<article data-code="'+k+'"><a href="/reel/'+k+'/"><video preload="none"></video></a></article>').join('');
-  return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{padding:0;margin:0}body{background:black;color:white}main{height:470px}#deck{width:350px;height:470px;overflow-y:'+ (layout==='deck'?'auto':'hidden')+';scroll-snap-type:y mandatory}article,a,video{display:block;width:350px;height:470px;scroll-snap-align:start}button{position:fixed;right:4px;top:10px}#decoy{height:'+(layout==='deck'?'800px':'0')+'}</style><main><div id="deck">'+cards+'</div>'+(layout==='dead'?'':'<button aria-label="Next reel" id="native">Down</button>')+'</main><div id="decoy"></div><script>window.nativeClicks=0;'+
-  'window.media=new Map();function wire(v,k){const m={ended:false,paused:false,duration:12,currentTime:1,readyState:4,currentSrc:"https://media.invalid/"+k+".mp4",seeking:false};window.media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}})};'+
+  return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{padding:0;margin:0}body{background:black;color:white}main{height:470px}#deck{width:350px;height:470px;overflow-y:'+ (isDeck?'auto':'hidden')+';scroll-snap-type:y mandatory}article,a,video{display:block;width:350px;height:470px;scroll-snap-align:start}button{position:fixed;right:4px;top:10px}#decoy{height:'+(isDeck?'800px':'0')+'}</style><main><div id="deck" tabindex="0">'+cards+'</div>'+(layout==='dead'?'':'<button aria-label="Next reel" id="native">Down</button>')+'</main><div id="decoy"></div><script>window.nativeClicks=0;'+
+  'window.media=new Map();function wire(v,k){const m={ended:false,paused:false,duration:12,currentTime:1,readyState:4,currentSrc:"https://media.invalid/"+k+".mp4",seeking:false,played:{length:0,start(){throw new DOMException("No range","IndexSizeError")},end(){throw new DOMException("No range","IndexSizeError")}}};window.media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}})};'+
   'for(const v of document.querySelectorAll("video"))wire(v,v.closest("article").dataset.code);'+
   'window.endReel=(index=0)=>{const v=document.querySelectorAll("video")[index];Object.assign(media.get(v),{ended:true,paused:true,currentTime:media.get(v).duration});v.dispatchEvent(new Event("ended"))};'+
   'document.querySelector("#native")?.addEventListener("click",()=>{window.nativeClicks++;'+(layout==='button'?'const a=document.querySelector("article a");a.href="/reel/'+following+'/";a.closest("article").dataset.code="'+following+'";wire(a.querySelector("video"),"'+following+'")':'')+'});</script>';
@@ -145,3 +146,117 @@ test('reset confirmation focuses Cancel and restores focus to Reset statistics',
  await page.keyboard.press('Enter');
  assert.equal(await focusText(),'Reset statistics');
 });
+
+async function waitForCard(page,index,timeout=5000) {
+ await page.waitForFunction(i=>Math.abs(document.querySelector('#deck').scrollTop-i*470)<3,index,{timeout});
+}
+async function setMedia(page,index,values,events=[]) {
+ await page.evaluate(({index,values,events})=>{
+  const v=document.querySelectorAll('video')[index];Object.assign(media.get(v),values);
+  for(const name of events)v.dispatchEvent(new Event(name));
+ },{index,values,events});
+}
+async function finishReel(page,index) {
+ await page.evaluate(i=>{
+  const v=document.querySelectorAll('video')[i],m=media.get(v);
+  m.played={length:1,start:()=>0,end:()=>m.duration};
+  window.endReel(i);
+ },index);
+}
+async function replayInput(page,kind='wheel') {
+ if(kind==='keyboard'){
+  await page.locator('#deck').focus();await page.keyboard.press('PageUp');
+ } else {
+  await page.mouse.move(155,215);await page.mouse.wheel(0,-470);
+ }
+}
+async function assertStillOn(page,index,ms) {
+ // Position samples catch transient double-advances as well as a changed final card.
+ const positions=await page.evaluate(ms=>new Promise(resolve=>{
+  const deck=document.querySelector('#deck'),start=performance.now(),samples=[];
+  function frame(){samples.push(deck.scrollTop);if(performance.now()-start<ms)requestAnimationFrame(frame);else resolve(samples)}
+  requestAnimationFrame(frame);
+ }),ms);
+ assert.ok(positions.length>4,'fixture must sample while foreground');
+ assert.ok(positions.every(top=>Math.abs(top-index*470)<4),`expected to stay on Reel ${index+1}; scroll range ${Math.min(...positions)}–${Math.max(...positions)}`);
+}
+async function assertOneLoadAndNoButton(page,docs) {
+ assert.equal(docs.length,1,'must stay on the original document');
+ assert.equal(await page.evaluate(()=>window.nativeClicks),0,'must not use a native Next/Suggested action');
+}
+async function startPlayingReplay(page,index){
+ await setMedia(page,index,{ended:false,paused:false,currentTime:0.1},['playing','timeupdate']);
+ for(const time of [0.26,0.42,0.58,0.74,0.9,1.06,1.22]){
+  await pause(165);await setMedia(page,index,{currentTime:time},['timeupdate']);
+ }
+}
+test('replay: trusted wheel into a completed card ignores its stale ended flag, then returns to the partial card',async t=>{
+ const {page,docs}=await run(t,{layout:'replay',settings:{cooldownMs:0,skipLong:false,nextMode:'scroll'}});
+ await finishReel(page,0);await waitForCard(page,1);await pause(750);
+ await setMedia(page,1,{currentTime:3.5},['timeupdate']);
+ await replayInput(page);await waitForCard(page,0);
+ await assertStillOn(page,0,1100);
+ await startPlayingReplay(page,0);await assertStillOn(page,0,650);
+ await finishReel(page,0);await waitForCard(page,1);await assertStillOn(page,1,1000);
+ await assertOneLoadAndNoButton(page,docs);
+});
+test('replay: a real PageUp into a long Reel holds past the skip threshold; a fresh finish still resumes',async t=>{
+ const {page,docs}=await run(t,{layout:'replay',settings:{cooldownMs:0,nextMode:'scroll'}});
+ await setMedia(page,0,{duration:90,currentTime:4});
+ await waitForCard(page,1);await pause(750);
+ await replayInput(page,'keyboard');await waitForCard(page,0);
+ await assertStillOn(page,0,1100);
+ await startPlayingReplay(page,0);
+ await setMedia(page,0,{currentTime:6},['timeupdate']);await assertStillOn(page,0,850);
+ await finishReel(page,0);await waitForCard(page,1);await assertStillOn(page,1,1000);
+ await assertOneLoadAndNoButton(page,docs);
+});
+test('replay: fresh natural loop after rewind passes contiguous finished Reels, not the next partially watched Reel',async t=>{
+ const {page,docs}=await run(t,{layout:'replay',settings:{cooldownMs:0,skipLong:false,nextMode:'scroll'}});
+ await finishReel(page,0);await waitForCard(page,1);await pause(650);
+ await finishReel(page,1);await waitForCard(page,2);await pause(650);
+ await setMedia(page,2,{currentTime:6.5},['timeupdate']);
+ await page.evaluate(()=>{const v=document.querySelectorAll('video')[2];media.get(v).played={length:1,start:()=>0,end:()=>6.5}});
+ await replayInput(page);await waitForCard(page,1);await assertStillOn(page,1,400);
+ await replayInput(page);await waitForCard(page,0);await assertStillOn(page,0,600);
+ await startPlayingReplay(page,0);
+ await page.evaluate(()=>{const v=document.querySelector('video');media.get(v).played={length:1,start:()=>0,end:()=>12}});
+ await setMedia(page,0,{currentTime:11.92},['timeupdate']);await pause(220);
+ await setMedia(page,0,{currentTime:0.05},['timeupdate']);
+ await waitForCard(page,2);await assertStillOn(page,2,1100);
+ await assertOneLoadAndNoButton(page,docs);
+});
+test('replay: timed pause prevents natural replay completion from moving the deck; explicit next still works',async t=>{
+ const {page,docs}=await run(t,{layout:'replay',settings:{cooldownMs:0,skipLong:false,nextMode:'scroll'}});
+ await finishReel(page,0);await waitForCard(page,1);await pause(750);
+ await replayInput(page);await waitForCard(page,0);await startPlayingReplay(page,0);
+ const pill=page.getByRole('button',{name:/settings$/i}).first();await pill.click();
+ await page.getByRole('button',{name:'Pause automation',exact:true}).click();
+ await finishReel(page,0);await assertStillOn(page,0,1000);
+ await page.getByRole('button',{name:'Next now',exact:true}).click();
+ await waitForCard(page,1);await assertStillOn(page,1,1000);await assertOneLoadAndNoButton(page,docs);
+});
+
+test('replay: historical pending end is ignored even if the returned video has already restarted',async t=>{
+ const {page,docs}=await run(t,{layout:'replay',settings:{cooldownMs:0,skipLong:false,nextMode:'scroll'}});
+ await finishReel(page,0);await waitForCard(page,1);await pause(750);
+ await setMedia(page,0,{ended:false,paused:false,currentTime:1});
+ await replayInput(page);await waitForCard(page,0);await assertStillOn(page,0,1100);
+ await startPlayingReplay(page,0);await finishReel(page,0);
+ await waitForCard(page,1);await assertStillOn(page,1,1000);await assertOneLoadAndNoButton(page,docs);
+});
+test('replay: do not skip a partial Reel merely because it once emitted ended',async t=>{
+ const {page,docs}=await run(t,{layout:'replay',settings:{cooldownMs:0,skipLong:false,nextMode:'scroll',watchedAfterSeconds:0}});
+ await finishReel(page,0);await waitForCard(page,1);await pause(650);
+ await page.evaluate(()=>{
+  const v=document.querySelectorAll('video')[1];media.get(v).played={length:2,start:i=>i?11.8:0,end:i=>i?12:2};
+  window.endReel(1);
+ });
+ await waitForCard(page,2);await pause(650);
+ await replayInput(page);await waitForCard(page,1);await assertStillOn(page,1,400);
+ await replayInput(page);await waitForCard(page,0);await assertStillOn(page,0,650);
+ await startPlayingReplay(page,0);await finishReel(page,0);
+ await waitForCard(page,1);await assertStillOn(page,1,1000);
+ await assertOneLoadAndNoButton(page,docs);
+});
+
