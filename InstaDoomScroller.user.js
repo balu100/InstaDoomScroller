@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.4
+// @version      12.0.5
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.4";
+  const VERSION = "12.0.5";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -52,6 +52,10 @@
     "sponsorizzato", "sponsorizzata", "annuncio", "anúncio",
   ]);
   const SHORT_AD_LABELS = new Set(["ad", "anuncio", "annuncio", "anúncio", "werbung", "publicité"]);
+  const FOLLOW_CONTROL_NAMES = new Set([
+    "follow", "following", "követés", "követem", "követed", "követés alatt",
+    "folgen", "gefolgt", "suivre", "abonné", "seguir", "siguiendo", "suivi",
+  ]);
   const AD_ACTIONS = new Set([
     "learn more", "shop now", "install now", "sign up", "download", "book now", "get offer",
     "apply now", "contact us", "send message", "subscribe", "more information", "see details", "view details",
@@ -853,6 +857,11 @@
         // Generic "Ad" could be a caption that happens to say just that.
         // Require independent badge semantics or a separate CTA in its pane.
         if (strong || !SHORT_AD_LABELS.has(text) || distinctAdAction(label, pane, scope)) return { text, pane, method: "Card badge" };
+        const proof = videoFooterProof({ host: label, rect: r, value: text }, pane, reel);
+        if (proof) {
+          const result = ownAdEvidence(reel, { text, pane, badge: label, action: proof.control, method: "Video footer badge" });
+          if (result) return result;
+        }
       }
     }
     return null;
@@ -941,6 +950,121 @@
     return false;
   }
 
+  function paneBranch(pane, node) {
+    for (let branch = node; branch && branch !== pane; branch = branch.parentElement) {
+      if (branch.parentElement === pane) return branch;
+    }
+    return null;
+  }
+
+  function dedicatedFooterRow(badge, pane) {
+    let row = null;
+    for (let el = badge.host, depth = 0; el && el !== pane && depth < 5; el = el.parentElement, depth++) {
+      if (labelText(el.textContent) !== badge.value) break;
+      if (/^(?:block|flex|grid|flow-root|list-item)$/.test(getComputedStyle(el).display)) row = el;
+    }
+    return row;
+  }
+
+  function displayedProfile(link) {
+    try {
+      const url = new URL(link.href, location.origin);
+      if (url.origin !== location.origin) return null;
+      const name = accountFromUrlLike(url.href);
+      if (!name) return null;
+      const label = [link, ...link.querySelectorAll('span, [dir]')].find(el =>
+        labelText(el.textContent).replace(/^@/, "") === name && elementIsVisible(el));
+      if (!label) return null;
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const glyphs = range.getBoundingClientRect();
+      return glyphs.width && glyphs.height ? glyphs : label.getBoundingClientRect();
+    } catch { return null; }
+  }
+
+  function readableCaptionBox(el, pane) {
+    // Match genuine visible caption text, including paragraphs, but not a
+    // comment thread, an account link, a control or navigation text.
+    const mutedRegions = '[role="dialog"], nav, [aria-label*="comments" i], [data-comment], [data-testid*="comment" i], .comment, [aria-hidden="true"], [inert]';
+    if (el.closest(mutedRegions) || el.closest(AD_CONTROL_SELECTOR) || el.querySelector("video")) return null;
+    const value = labelText(el.textContent);
+    if (value.length < 15 || value.length > 1500 || (value.match(/\p{L}{2,}/gu) || []).length < 2) return null;
+    for (let node = el; node && pane.contains(node); node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (Number(style.opacity) === 0 || style.visibility === "hidden" || style.display === "none") return null;
+      if (node === pane) break;
+    }
+    const visible = rectVisibility(el);
+    if (!visible || visible.visibleArea < 100 || visible.ratio < 0.6) return null;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const box = range.getBoundingClientRect();
+    return box.width > 35 && box.height >= 8 ? box : visible.rect;
+  }
+
+  function videoFooterProof(badge, pane, reel) {
+    if (!reel?.video || !pane || pane.contains(reel.video) ||
+        pane.querySelector("video") || pane.querySelectorAll("*").length > 160) return null;
+    const row = dedicatedFooterRow(badge, pane);
+    const badgeBranch = row && paneBranch(pane, row);
+    if (!badgeBranch) return null;
+    // The entire badge branch is independently dedicated to disclosure, not
+    // a final line of someone's caption or account text.
+    if (labelText(badgeBranch.textContent) !== badge.value) return null;
+    const activeCode = reel.code || currentReelCode();
+    const authorLinks = [];
+    for (const link of pane.querySelectorAll('a[href]')) {
+      const code = reelCodeFromUrlLike(link.href);
+      if (code && code !== activeCode) return null;
+      if (badgeBranch.contains(link)) continue;
+      const rect = displayedProfile(link);
+      if (rect && visibleAdText(link, pane)) authorLinks.push({ link, rect });
+    }
+    if (authorLinks.length !== 1) return null;
+    const { link: profile, rect: a } = authorLinks[0], b = badge.rect;
+    if (a.bottom > b.top - 18 || b.top - a.bottom > Math.min(290, innerHeight * 0.44) ||
+        Math.abs(a.left - b.left) > 102) return null;
+    const controls = [...pane.querySelectorAll(CTA_CONTROL_SELECTOR)].filter(control => {
+      if (control.contains(profile) || profile.contains(control) || badgeBranch.contains(control) ||
+          control.closest('a[href]') === profile ||
+          !FOLLOW_CONTROL_NAMES.has(labelText(control.textContent || control.getAttribute("aria-label"))) ||
+          !visibleAdText(control, pane) || control.disabled || control.getAttribute("aria-disabled") === "true") return false;
+      const f = control.getBoundingClientRect();
+      return Math.abs((f.top + f.bottom - a.top - a.bottom) / 2) < 27 &&
+        f.left >= a.left - 10 && f.left - a.right < 155;
+    });
+    const distinct = controls.filter(el => !controls.some(child => child !== el && el.contains(child)));
+    if (distinct.length !== 1) return null;
+    const control = distinct[0];
+    for (const caption of pane.querySelectorAll('p, span, [dir="auto"], div')) {
+      const branch = paneBranch(pane, caption);
+      if (!branch || branch === badgeBranch || branch.contains(profile) || branch.contains(control) ||
+          caption.contains(row) || row.contains(caption)) continue;
+      const c = readableCaptionBox(caption, pane);
+      if (c && c.top >= a.bottom - 3 && c.bottom <= b.top - 3 && Math.abs(c.left - b.left) <= 68) {
+        return { profile, control, rect: a };
+      }
+    }
+    return null;
+  }
+
+  function uniqueVideoFooterPane(badge, reel, videoRect, competingVideos) {
+    const side = sideForText(badge, videoRect);
+    if (!reel?.video || !side) return null;
+    for (let pane = badge.host.parentElement, depth = 0; pane && depth < 9; pane = pane.parentElement, depth++) {
+      if (pane.matches(SIDE_PANE_BOUNDARY) || pane.contains(reel.video)) break;
+      const proof = videoFooterProof(badge, pane, reel);
+      if (!proof) continue;
+      const peer = { host: proof.profile, rect: proof.rect };
+      if (adSideAlignment(badge, peer, videoRect) !== side ||
+          competingVideos.some(other => adSideAlignment(badge, peer, other.rect))) return null;
+      const paired = commonMetadataPane(badge, peer, reel.video, side, videoRect, reel.code || currentReelCode());
+      if (paired !== pane) return null;
+      return { text: badge.value, pane, badge: badge.host, action: proof.control, method: "Side video footer badge" };
+    }
+    return null;
+  }
+
   function sidePaneAdLabel(reel) {
     const video = reelAnchor(reel);
     if (!isReelsPage() || !video || !(reel.visibility?.ratio >= 0.64) ||
@@ -966,6 +1090,9 @@
       .filter(el => el !== video)
       .map(el => rectVisibility(el)).filter(item => item && item.ratio >= 0.30);
     for (const badge of badges) {
+      const footer = uniqueVideoFooterPane(badge, reel, videoRect, competingVideos);
+      if (footer) qualifyingPanes.set(footer.pane, footer);
+      if (qualifyingPanes.size > 1) return null;
       for (const action of actions) {
         const side = adSideAlignment(badge, action, videoRect);
         if (!side || competingVideos.some(other => adSideAlignment(badge, action, other.rect))) continue;
@@ -976,6 +1103,16 @@
       }
     }
     return qualifyingPanes.values().next().value || null;
+  }
+
+  function ownAdEvidence(reel, result) {
+    if (!result) return null;
+    const anchor = reelAnchor(reel), identity = `${reel.id}|${reel.src}`;
+    const owner = detachedBadgeOwners.get(result.badge);
+    if ((owner && (owner.anchor !== anchor || owner.identity !== identity)) ||
+        (!owner && navigation.state !== "watching" && navigation.startAnchor !== anchor && reel.kind !== "static-ad")) return null;
+    if (!owner) detachedBadgeOwners.set(result.badge, { anchor, identity });
+    return result;
   }
 
   function linkedSideEvidence(reel) {
@@ -989,14 +1126,8 @@
     }
     // Portals can stay mounted after the feed moves. A disclosure that proved
     // one item can never be reused to skip a different visual item.
-    let result = sidePaneAdLabel(reel);
-    if (result) {
-      const owner = detachedBadgeOwners.get(result.badge);
-      if ((owner && (owner.anchor !== anchor || owner.identity !== identity)) ||
-          (!owner && navigation.state !== "watching" && navigation.startAnchor !== anchor && reel.kind !== "static-ad")) result = null;
-      else if (!owner) detachedBadgeOwners.set(result.badge, { anchor, identity });
-      if (result && reel.kind === "static-ad") result.method = "Static badge + CTA";
-    }
+    const result = ownAdEvidence(reel, sidePaneAdLabel(reel));
+    if (result && reel.kind === "static-ad") result.method = "Static badge + CTA";
     adProbe = { method: result?.method || "None", video: anchor, identity, until: now + 240, result };
     return result;
   }

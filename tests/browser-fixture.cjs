@@ -537,3 +537,76 @@ test('static ads: an otherwise ordinary image and lone Ad text do not qualify wi
  await assertStaticAdOutcome(page,docs,[],0);
 });
 
+
+function creatorReelsMarkup(kind,routeCode) {
+ const ordered=[routeCode,...adCodes.filter(k=>k!==routeCode)].slice(0,3);
+ const detached=['detached','competing','foreign','unrelated','bare','rail'].includes(kind);
+ const creatorRow=(handle='examplecreator')=>'<div class="creator-row"><a href="/'+handle+'/" dir="auto">'+handle+'</a><button type="button" class="creator-follow">Follow</button></div>';
+ const caption='<p class="creator-copy" dir="auto">A bright summer moment in a glass. Enjoy the rest of the summer holidays.</p>';
+ const ad='<div class="creator-ad"><span dir="auto">Ad</span></div>';
+ const account=creatorRow(kind==='foreign'?'anothercreator':'examplecreator');
+ let pane='<div class="creator-meta">'+account+caption+ad+'</div>';
+ if(kind==='typed-caption')pane='<div class="creator-meta">'+account+'<p class="creator-copy" data-caption>A note: this is <span dir="auto">Ad</span> text.</p><p class="creator-ad" data-caption><span dir="auto">Ad</span></p></div>';
+ if(kind==='bare')pane='<div class="creator-meta">'+ad+'</div>';
+ if(kind==='unrelated')pane='<div class="creator-meta">'+ad+'</div><aside class="outside-creator" aria-label="Suggested accounts">'+creatorRow('popularstars')+caption+'</aside>';
+ if(kind==='comments')pane='<div class="creator-meta" role="dialog" aria-label="Comments">'+account+caption+ad+'</div>';
+ if(kind==='foreign')pane='<div class="creator-meta">'+account+caption+ad+'<a class="creator-identity" href="/reel/'+ordered[1]+'/">View this Reel</a></div>';
+ if(kind==='rail')pane='<nav aria-label="Suggested accounts">'+pane+'</nav>';
+ const visibleMedia=(code,image)=>'<a class="creator-media" href="/reel/'+code+'/">'+(image?'<img src="'+promoImage+'" aria-label="Visual preview">':'<video preload="none"></video>')+'</a>';
+ const cards=ordered.map((code,index)=>{
+   const media=visibleMedia(code,kind==='image'&&index===0);
+   const item=kind==='detached'?'<div class="creator-wrap">'.repeat(10)+media+'</div>'.repeat(10):media;
+   return '<div class="creator-card" data-code="'+code+'">'+item+
+     (((!detached&&kind!=='adjacent'&&index===0)||(kind==='adjacent'&&index===1))?pane:'')+'</div>';
+ }).join('');
+ const overlay=detached?'<div id="creator-portal">'+pane+'</div>':'';
+ const other=kind==='competing'?'<div class="creator-other">'+visibleMedia(ordered[1],false)+'</div>':'';
+ const script=String.raw`window.nativeClicks=0;window.adCtaClicks=0;window.scrollCalls=[];window.media=new Map();
+ const deck=document.querySelector('#deck');
+ const scrollBy=deck.scrollBy.bind(deck);
+ deck.scrollBy=(...args)=>{window.scrollCalls.push(deck.scrollTop);return scrollBy(...args)};
+ for(const btn of document.querySelectorAll('.creator-follow'))btn.addEventListener('click',()=>window.adCtaClicks++);
+ for(const v of document.querySelectorAll('video')){
+  const host=v.closest('.creator-card'),m={ended:false,paused:false,duration:19,currentTime:7,readyState:4,currentSrc:'https://media.invalid/'+(host?.dataset.code||'competing-video')+'.mp4',seeking:false};
+  media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}});
+ }`;
+ return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{margin:0;overflow:hidden;background:#151515;color:#fff;font:14px/1.35 Arial,sans-serif}main,#deck,.creator-card{width:1250px;height:893px}#deck{overflow-y:auto;scroll-snap-type:y mandatory}.creator-card{position:relative;scroll-snap-align:start}.creator-media{display:block;position:absolute;left:431px;top:3px;width:496px;height:887px}.creator-media video,.creator-media img{width:100%;height:100%;object-fit:cover;background:#37294a}.creator-meta{position:absolute;left:125px;bottom:0;width:285px;height:174px}.creator-row{position:absolute;top:7px;left:0;display:flex;align-items:center;gap:12px}.creator-row a{color:white;font-weight:600}.creator-follow{color:#fff;background:transparent;border:1px solid #bbb;padding:4px 10px;border-radius:4px}.creator-copy{position:absolute;top:64px;left:0;margin:0;width:270px}.creator-ad{position:absolute;top:139px;left:0;width:285px;margin:0;font-size:12px}.creator-identity{position:absolute;top:98px;left:0;color:white}#creator-portal{position:fixed;inset:0;pointer-events:none}#creator-portal .creator-meta,#creator-portal .outside-creator{pointer-events:auto}.outside-creator{position:absolute;left:126px;bottom:60px;width:264px;height:110px}.creator-other{position:fixed;left:472px;top:3px;width:488px;height:887px;pointer-events:none}.creator-other .creator-media{left:0;top:0;width:100%;height:100%}</style><main><div id="deck">'+cards+'</div></main>'+other+overlay+'<script>'+script+'</script>';
+}
+function runCreatorAd(t,kind,settings={}) {
+ return run(t,{fixture:code=>creatorReelsMarkup(kind,code),settings:{skipLong:false,nextOnEnd:false,nextMode:'auto',...settings},viewport:{width:1618,height:893}});
+}
+async function waitForCreatorCard(page,index,timeout=4200) {
+ await page.waitForFunction(i=>Math.abs(document.querySelector('#deck').scrollTop-i*893)<3,index,{timeout});
+}
+async function assertCreatorCardStable(page,index,ms) {
+ const samples=await page.evaluate(ms=>new Promise(resolve=>{
+  const deck=document.querySelector('#deck'),start=performance.now(),positions=[];
+  function frame(){positions.push(deck.scrollTop);if(performance.now()-start<ms)requestAnimationFrame(frame);else resolve(positions)}
+  requestAnimationFrame(frame);
+ }),ms);
+ assert.ok(samples.length>4,'must sample scrolling while page is foreground');
+ assert.ok(samples.every(x=>Math.abs(x-index*893)<4),`must stay on creator card ${index+1}; scroll range ${Math.min(...samples)}–${Math.max(...samples)}`);
+}
+for(const [kind,description] of [
+ ['scoped','a common video card'],
+ ['detached','a separate fixed creator pane over deeply nested media'],
+])test('creator ads: a playing 19s video with separate Ad and creator+Follow+caption but no CTA, '+description,async t=>{
+ const {page,docs}=await runCreatorAd(t,kind);
+ await waitForCreatorCard(page,1);await assertCreatorCardStable(page,1,1000);await assertAdSurface(page,docs,1);
+});
+for(const [kind,description] of [
+ ['typed-caption','an exact Ad nested inside a caption paragraph'],
+ ['bare','a bare detached Ad with no creator structure'],
+ ['comments','an exact Ad in comments while comment pausing is off'],
+ ['unrelated','a popular unrelated account and Follow in a neighboring pane'],
+ ['rail','an unrelated creator rail with a full account row'],
+ ['foreign','a detached creator pane explicitly tied to a different Reel'],
+ ['adjacent','an unseen next card with its own creator and Ad'],
+ ['competing','two substantially equal, visibly aligned videos'],
+ ['image','a decoded static creative, even with Ad and a full creator row, without CTA'],
+])test('creator ads: no skip for '+description,async t=>{
+ const {page,docs}=await runCreatorAd(t,kind,{pauseOnDialogs:false});
+ if(kind==='image')await page.waitForFunction(()=>document.querySelector('.creator-media img').naturalWidth===496,{},{timeout:2000});
+ await assertCreatorCardStable(page,0,1200);await assertAdSurface(page,docs,0);
+});
+
