@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.6
+// @version      12.0.7
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.6";
+  const VERSION = "12.0.7";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -1048,11 +1048,12 @@
     return row;
   }
 
-  function displayedProfile(link) {
+  function displayedProfile(link, allowReelsTab = false) {
     try {
       const url = new URL(link.href, location.origin);
       if (url.origin !== location.origin) return null;
-      const name = accountFromUrlLike(url.href);
+      const tab = allowReelsTab && url.pathname.match(/^\/([A-Za-z0-9._]+)\/reels\/?$/);
+      const name = accountFromUrlLike(tab ? "/" + tab[1] + "/" : url.href);
       if (!name) return null;
       const label = [link, ...link.querySelectorAll('span, [dir]')].find(el =>
         labelText(el.textContent).replace(/^@/, "") === name && elementIsVisible(el));
@@ -1064,11 +1065,12 @@
     } catch { return null; }
   }
 
-  function readableCaptionBox(el, pane) {
+  function readableCaptionBox(el, pane, captionControl = null) {
     // Match genuine visible caption text, including paragraphs, but not a
     // comment thread, an account link, a control or navigation text.
     const mutedRegions = '[role="dialog"], nav, [aria-label*="comments" i], [data-comment], [data-testid*="comment" i], .comment, [aria-hidden="true"], [inert]';
-    if (el.closest(mutedRegions) || el.closest(AD_CONTROL_SELECTOR) || el.querySelector("video")) return null;
+    const control = el.closest(AD_CONTROL_SELECTOR);
+    if (el.closest(mutedRegions) || (control && control !== captionControl) || el.querySelector("video")) return null;
     const value = labelText(el.textContent);
     if (value.length < 15 || value.length > 1500 || (value.match(/\p{L}{2,}/gu) || []).length < 2) return null;
     for (let node = el; node && pane.contains(node); node = node.parentElement) {
@@ -1078,10 +1080,33 @@
     }
     const visible = rectVisibility(el);
     if (!visible || visible.visibleArea < 100 || visible.ratio < 0.6) return null;
+    // The full text range of a collapsed caption can extend outside its slot.
+    if (captionControl) return visible.rect;
     const range = document.createRange();
     range.selectNodeContents(el);
     const box = range.getBoundingClientRect();
     return box.width > 35 && box.height >= 8 ? box : visible.rect;
+  }
+
+  function wrappedFooterCaption(badge, branch) {
+    // Desktop Reels can wrap their expandable caption in a presentation
+    // sibling. The exact disclosure must still occupy its own neutral row.
+    if (!branch?.matches("div") || branch.children.length !== 1 ||
+        branch.firstElementChild !== badge.host || !badge.host.matches('span[dir="auto"]')) return null;
+    const caption = branch.previousElementSibling;
+    if (!caption?.matches('div[role="presentation"]') || caption.children.length !== 1) return null;
+    const control = caption.firstElementChild;
+    if (!control.matches('div[role="button"][tabindex="0"]:not([aria-disabled="true"])')) return null;
+    const boxes = control.querySelectorAll('div[dir="auto"]');
+    const author = caption.previousElementSibling;
+    return boxes.length === 1 && author ? { caption, control, box: boxes[0], author } : null;
+  }
+
+  function sameProfileAvatar(profile, author) {
+    const path = new URL(profile.href).pathname.replace(/\/$/, "");
+    return [...author.querySelectorAll('a[href]')].some(link => link !== profile &&
+      link.origin === location.origin && link.pathname.replace(/\/$/, "") === path &&
+      link.querySelector("img") && visibleAdText(link, author));
   }
 
   function videoFooterProof(badge, pane, reel, trace = null) {
@@ -1100,6 +1125,7 @@
       trace?.note("Footer", "Badge not alone in its independent branch");
       return null;
     }
+    const wrapped = wrappedFooterCaption(badge, badgeBranch);
     const activeCode = reel.code || currentReelCode();
     const authorLinks = [];
     for (const link of pane.querySelectorAll('a[href]')) {
@@ -1108,20 +1134,26 @@
         trace?.note("Footer", "Another Reel link conflicts with the active media");
         return null;
       }
-      if (badgeBranch.contains(link)) continue;
-      const rect = displayedProfile(link);
+      // Caption @mentions are not candidate author links in this layout.
+      if (badgeBranch.contains(link) || (wrapped && !wrapped.author.contains(link))) continue;
+      const rect = displayedProfile(link, Boolean(wrapped));
       if (rect && visibleAdText(link, pane)) authorLinks.push({ link, rect });
     }
     trace?.note("Footer", authorLinks.length === 1 ? "One visible same-origin author profile: yes" : "One visible same-origin author profile: no");
     if (authorLinks.length !== 1) return null;
     const { link: profile, rect: a } = authorLinks[0], b = badge.rect;
+    if (wrapped && !sameProfileAvatar(profile, wrapped.author)) {
+      trace?.note("Footer", "Expandable caption layout has no matching author avatar");
+      return null;
+    }
     if (a.bottom > b.top - 18 || b.top - a.bottom > Math.min(290, innerHeight * 0.44) ||
         Math.abs(a.left - b.left) > 102) {
       trace?.note("Footer", "Author row not aligned above badge");
       return null;
     }
     const controls = [...pane.querySelectorAll(CTA_CONTROL_SELECTOR)].filter(control => {
-      if (control.contains(profile) || profile.contains(control) || badgeBranch.contains(control) ||
+      if ((wrapped && !wrapped.author.contains(control)) ||
+          control.contains(profile) || profile.contains(control) || badgeBranch.contains(control) ||
           control.closest('a[href]') === profile ||
           !FOLLOW_CONTROL_NAMES.has(labelText(control.textContent || control.getAttribute("aria-label"))) ||
           !visibleAdText(control, pane) || control.disabled || control.getAttribute("aria-disabled") === "true") return false;
@@ -1133,6 +1165,16 @@
     trace?.note("Footer", distinct.length === 1 ? "Distinct Follow or Following control: yes" : "Distinct Follow or Following control: no");
     if (distinct.length !== 1) return null;
     const control = distinct[0];
+    if (wrapped) {
+      const c = readableCaptionBox(wrapped.box, pane, wrapped.control);
+      if (c && c.width > 35 && c.height >= 8 && c.top >= a.bottom - 3 &&
+          c.bottom <= b.top - 3 && Math.abs(c.left - b.left) <= 68) {
+        trace?.note("Footer", "Separate visible expandable caption between author and badge: yes");
+        return { profile, control, rect: a };
+      }
+      trace?.note("Footer", "Separate visible expandable caption between author and badge: no");
+      return null;
+    }
     for (const caption of pane.querySelectorAll('p, span, [dir="auto"], div')) {
       const branch = paneBranch(pane, caption);
       if (!branch || branch === badgeBranch || branch.contains(profile) || branch.contains(control) ||
