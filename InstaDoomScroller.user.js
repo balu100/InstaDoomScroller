@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.1
+// @version      12.0.2
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.1";
+  const VERSION = "12.0.2";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -45,12 +45,27 @@
   const NAVIGATION_STABLE_MS = 350;
   const REPLAY_CHAIN_LIMIT = 6;
   const REPLAY_GESTURE_MS = 2400;
+  // Visible disclosure text only. "Paid partnership" is not a placement badge.
+  const AD_LABELS = new Set([
+    "ad", "sponsored", "advertisement", "hirdetés", "szponzorált", "gesponsert", "werbung",
+    "sponsorisé", "sponsorisée", "publicité", "patrocinado", "patrocinada", "anuncio",
+    "sponsorizzato", "sponsorizzata", "annuncio", "anúncio",
+  ]);
+  const SHORT_AD_LABELS = new Set(["ad", "anuncio", "annuncio", "anúncio", "werbung", "publicité"]);
+  const AD_ACTIONS = new Set([
+    "learn more", "shop now", "install now", "sign up", "download", "book now", "get offer",
+    "apply now", "contact us", "send message", "subscribe", "more information",
+    "további információ", "tudj meg többet", "vásárlás", "regisztráció",
+    "mehr dazu", "mehr erfahren", "jetzt einkaufen", "en savoir plus", "acheter",
+    "más información", "comprar", "scopri di più", "saiba mais", "comprar agora",
+  ]);
   const UI_ROOT_ID = "insta-doom-scroller";
 
   const DEFAULT_CFG = {
     enabled: true,
     nextOnEnd: true,
     skipLong: true,
+    skipAds: true,
     maxSeconds: 30,
     skipAfterSeconds: 2,
     watchedAfterSeconds: 3,
@@ -75,6 +90,7 @@
     videosSeen: 0,
     videosWatched: 0,
     skippedLong: 0,
+    skippedAds: 0,
     autoNextEnd: 0,
     manualNext: 0,
     urlNext: 0,
@@ -211,6 +227,7 @@
       enabled: Boolean(value.enabled),
       nextOnEnd: Boolean(value.nextOnEnd),
       skipLong: Boolean(value.skipLong),
+      skipAds: value.skipAds !== false,
       maxSeconds: numberInRange(value.maxSeconds, DEFAULT_CFG.maxSeconds, 1, 3600),
       skipAfterSeconds: numberInRange(
         value.skipAfterSeconds,
@@ -249,6 +266,7 @@
       videosSeen: numberInRange(value.videosSeen, 0, 0, Number.MAX_SAFE_INTEGER),
       videosWatched: numberInRange(value.videosWatched, 0, 0, Number.MAX_SAFE_INTEGER),
       skippedLong: numberInRange(value.skippedLong, 0, 0, Number.MAX_SAFE_INTEGER),
+      skippedAds: numberInRange(value.skippedAds, 0, 0, Number.MAX_SAFE_INTEGER),
       autoNextEnd: numberInRange(value.autoNextEnd, 0, 0, Number.MAX_SAFE_INTEGER),
       manualNext: numberInRange(value.manualNext, 0, 0, Number.MAX_SAFE_INTEGER),
       urlNext: numberInRange(value.urlNext, 0, 0, Number.MAX_SAFE_INTEGER),
@@ -267,7 +285,8 @@
       const playback = videoPlayback.get(currentReel.video);
       if (playback) { playback.pendingEnd = false; playback.pendingLoop = false; }
     }
-    if ((navigation.type === "long" && !cfg.skipLong) || (navigation.type === "end" && !cfg.nextOnEnd)) cancelNavigation("Playback setting changed");
+    if ((navigation.type === "ad" && !cfg.skipAds) || (navigation.type === "long" && !cfg.skipLong) ||
+        (navigation.type === "end" && !cfg.nextOnEnd)) cancelNavigation("Playback setting changed");
     if (!cfg.enabled) {
       if (navigation.type !== "manual") cancelNavigation("Automation disabled");
       resetEndProbe();
@@ -680,6 +699,84 @@
     return Boolean(visibility && visibility.visibleArea > 64);
   }
 
+  const AD_TEXT_SELECTOR = 'span, small, div, [aria-label]';
+  const AD_EXCLUDED_REGION = [
+    "p", "blockquote", "figcaption", "form", "nav", "[inert]", '[aria-hidden="true"]',
+    '[role="dialog"]', '[role="menu"]', '[data-caption]', '[data-comment]',
+    '[data-testid*="caption" i]', '[data-testid*="comment" i]',
+    '[aria-label="Comments" i]', '[aria-label="Caption" i]', ".caption", ".comment",
+  ].join(", ");
+  const AD_CONTROL_SELECTOR = 'a, button, [role="link"], [role="button"]';
+
+  function labelText(value) {
+    return String(value || "").trim().replace(/\s+/gu, " ").toLowerCase();
+  }
+
+  function visibleAdText(element, scope) {
+    for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+      if (node.matches('[inert], [aria-hidden="true"]') ||
+          (scope.contains(node) && node.matches(AD_EXCLUDED_REGION))) return false;
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+    }
+    return elementIsVisible(element);
+  }
+
+  function distinctAdAction(label, pane, scope) {
+    if (pane.contains(scope.querySelector("video"))) return false;
+    for (const action of pane.querySelectorAll(AD_CONTROL_SELECTOR)) {
+      if (action.contains(label) || label.contains(action) ||
+          ![action.textContent, action.getAttribute("aria-label")].some(value => AD_ACTIONS.has(labelText(value))) ||
+          !visibleAdText(action, scope)) continue;
+      const a = action.getBoundingClientRect(), l = label.getBoundingClientRect();
+      // A separate nearby reader-facing control, not a caption containing the words.
+      if ((a.bottom <= l.top + 2 || a.top >= l.bottom - 2) &&
+          Math.max(a.top - l.bottom, l.top - a.bottom) <= Math.min(300, innerHeight * 0.6)) return true;
+    }
+    return false;
+  }
+
+  function sponsoredLabel(reel) {
+    if (!reel?.video || !(reel.visibility?.ratio >= 0.50)) return null;
+    const video = reel.video, v = video.getBoundingClientRect();
+    for (let scope = video.parentElement, depth = 0; scope && depth < 8; scope = scope.parentElement, depth++) {
+      if (scope.matches('body, html, main, [role="main"], [role="feed"], [role="list"]') ||
+          scope.querySelectorAll("video").length !== 1) break;
+      if (scope.matches(AD_EXCLUDED_REGION)) break;
+      let inspected = 0;
+      for (const label of scope.querySelectorAll(AD_TEXT_SELECTOR)) {
+        if (++inspected > 180) break;
+        // Exact visible leaf text only. Never inspect a caption's prose, an
+        // account link, a button, or an adjacent/hidden card's text.
+        const article = label.closest('article, [role="article"]');
+        const sidebar = label.closest('aside, [role="complementary"]');
+        if ((article && !article.contains(video)) || (sidebar && !sidebar.contains(video) && !article?.contains(video)) ||
+            label.children.length || label.closest(AD_CONTROL_SELECTOR) ||
+            !AD_LABELS.has(labelText(label.textContent))) continue;
+        if (!visibleAdText(label, scope)) continue;
+        // A two-letter badge can still occupy a full-width metadata row.
+        // Measure the visible glyph bounds, not that row's layout width.
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        const glyphs = range.getBoundingClientRect();
+        const r = glyphs.width && glyphs.height ? glyphs : label.getBoundingClientRect();
+        if (r.height > 55 || r.width > 200 || r.bottom < v.top - 24 || r.top > v.bottom + 24 ||
+            r.right < v.left - Math.min(350, innerWidth * 0.6) ||
+            r.left > v.right + Math.min(350, innerWidth * 0.6)) continue;
+        const text = labelText(label.textContent);
+        let pane = label;
+        while (pane.parentElement && pane.parentElement !== scope) pane = pane.parentElement;
+        if (pane.contains(video)) continue; // Check at the common one-media wrapper instead.
+        const strong = labelText(label.getAttribute("aria-label")) === text ||
+          Boolean(label.closest('[data-testid="ad-label"], [data-testid="sponsored-label"], [data-testid="sponsored-badge"]'));
+        // Generic "Ad" could be a caption that happens to say just that.
+        // Require independent badge semantics or a separate CTA in its pane.
+        if (strong || !SHORT_AD_LABELS.has(text) || distinctAdAction(label, pane, scope)) return { text, pane };
+      }
+    }
+    return null;
+  }
+
   function clickExactNextButton(reel) {
     const scope = reel?.video.closest('[role="dialog"], main, [role="main"]') ||
       document.querySelector('main, [role="main"]') || document.body;
@@ -688,8 +785,9 @@
     const generic = /^(?:next|down|scroll down|következő|lefelé)$/i;
     const area = reel.video.getBoundingClientRect();
     let localButton = null;
+    const adPane = sponsoredLabel(reel)?.pane;
     for (const el of scope.querySelectorAll('button, [role="button"]')) {
-      if (el.disabled || el.closest('[aria-disabled="true"], [aria-hidden="true"], [inert], [role="menu"], nav') ||
+      if (adPane?.contains(el) || el.disabled || el.closest('[aria-disabled="true"], [aria-hidden="true"], [inert], [role="menu"], nav') ||
           !elementIsVisible(el) || (el.closest('[role="dialog"]') && !el.closest('[role="dialog"]').contains(reel.video))) continue;
       const card = el.closest('article, [role="article"]');
       if (card && !card.contains(reel.video)) continue;
@@ -842,7 +940,7 @@
   function restorePendingNavigation() {
     const pending = readJson("sessionStorage", PENDING_NAV_KEY, {});
     if (!pending.createdAt || Date.now() - pending.createdAt > 60000 ||
-        !["url", "feed"].includes(pending.method) || !["end", "long", "manual"].includes(pending.type)) {
+        !["url", "feed"].includes(pending.method) || !["end", "long", "ad", "manual"].includes(pending.type)) {
       try { sessionStorage.removeItem(PENDING_NAV_KEY); } catch {}
       return;
     }
@@ -905,6 +1003,7 @@
       clearCompletionFlags(reel);
     }
     if (navigation.type === "manual") incrementStat("manualNext");
+    else if (navigation.type === "ad") incrementStat("skippedAds");
     else if (navigation.type === "long" && activeTracker.lastLongCountedId !== navigation.startId) {
       incrementStat("skippedLong");
       activeTracker.lastLongCountedId = navigation.startId;
@@ -952,13 +1051,26 @@
     if (!reel) return false;
     // A changed visible media node/URI can precede playback readiness or the route update.
     return Boolean((navigation.startVideo && navigation.startVideo !== reel.video) ||
+      // A recycled video can have acquired its first source mid-transition.
+      // Delay any additional input unless a new card is actually proved.
+      (navigation.type === "ad" && navigation.startVideo === reel.video && !navigation.startSrc && reel.src) ||
       (navigation.startSrc && reel.src && reel.src !== navigation.startSrc) ||
       (navigation.startCode && reel.code && reel.code !== navigation.startCode && reel.codeSource === "link"));
   }
 
   function navigationChanged(reel) {
-    if (!reel || reel.video.readyState < 2) return false;
+    if (!reel) return false;
     if (navigation.targetCode && reel.code !== navigation.targetCode) return false;
+    // A labeled adjacent placement can be accepted before its media buffers.
+    // Badge text alone is never a new identity, and a still-arriving organic
+    // post keeps the ordinary ready-state guard.
+    const distinctVideo = navigation.startVideo && navigation.startVideo !== reel.video;
+    const distinctSource = navigation.startSrc && reel.src && navigation.startSrc !== reel.src;
+    const distinctLink = navigation.startCode && reel.code && reel.codeSource === "link" && navigation.startCode !== reel.code;
+    if (!navigation.targetCode && cfg.skipAds && (distinctVideo || distinctSource || distinctLink) && sponsoredLabel(reel)) return true;
+    if (reel.video.readyState < 2) return false;
+    if (navigation.type === "ad" && !navigation.startSrc && !navigation.startCode &&
+        navigation.startVideo === reel.video && reel.src && reel.codeSource === "link" && !sponsoredLabel(reel)) return true;
     if (navigation.startCode && reel.code && navigation.startCode !== reel.code && reel.codeSource === "link") return true;
     if (navigation.startSrc && reel.src === navigation.startSrc) return false;
     if (navigation.startCode && reel.code && navigation.startCode !== reel.code) return true;
@@ -976,7 +1088,7 @@
       return true;
     }
     if (navigationChanged(reel)) {
-      const identity = `${reel.code || reel.id}|${reel.src}`;
+      const identity = `${videoIdForElement(reel.video)}|${reel.code || reel.id}|${reel.src}`;
       if (navigation.candidateId !== identity) {
         navigation.candidateId = identity;
         navigation.candidateSince = Date.now();
@@ -1004,7 +1116,8 @@
         return true;
       }
       if (navigation.type !== "manual") {
-        const disabled = !cfg.enabled || (navigation.type === "end" ? !cfg.nextOnEnd : !cfg.skipLong || isLongSkipExempt(reel));
+        const disabled = !cfg.enabled || (navigation.type === "ad" ? !cfg.skipAds || !sponsoredLabel(reel) :
+          navigation.type === "end" ? !cfg.nextOnEnd : !cfg.skipLong || isLongSkipExempt(reel));
         const blocked = disabled ? "Automation changed" : automationBlockReason(reel, navigation.type);
         if (blocked) {
           cancelNavigation(blocked);
@@ -1028,11 +1141,20 @@
     }
 
     const now = Date.now();
-    if (!manual && (now - lastActionAt < cfg.cooldownMs || now < retryAfterAt || manualGesture?.until > now || touchStart?.until > now)) return false;
+    if (!manual && (now < retryAfterAt || manualGesture?.until > now || touchStart?.until > now)) return false;
     const reel = getActiveReel();
     if (!reel || (expectedReel && (reel.video !== expectedReel.video ||
         reel.id !== expectedReel.id || reel.src !== expectedReel.src))) return false;
     if (!manual) {
+      // If an end event wins the race against polling, still treat known paid
+      // placements as ads, not length skips or playback completions.
+      const badged = cfg.skipAds && sponsoredLabel(reel);
+      if (badged) {
+        type = "ad";
+        reason = "sponsored Reel";
+      } else if (type === "ad") return false;
+      const cooldown = type === "ad" ? Math.min(650, cfg.cooldownMs) : cfg.cooldownMs;
+      if (now - lastActionAt < cooldown) return false;
       if ((type === "end" && !cfg.nextOnEnd) || (type === "long" && (!cfg.skipLong || isLongSkipExempt(reel)))) return false;
       const blocked = automationBlockReason(reel, type);
       if (blocked) {
@@ -1047,7 +1169,7 @@
       origin: reel.id, remaining: REPLAY_CHAIN_LIMIT, moved: false,
       seen: new Set([reel.id]),
     } : null;
-    if (manual || continuingReplay) {
+    if (manual || continuingReplay || type === "ad") {
       replayVisit = null;
       freshArrival = null;
       manualGesture = null;
@@ -1057,14 +1179,17 @@
     lastActionAt = now;
     persistControls();
     navigation.state = "advancing";
+    // Ads can be injected without a permalink; even when there is one, the
+    // rendered URL queue does not prove which Reel immediately follows the ad.
+    const inPageOnly = continuingReplay || type === "ad";
     navigation.methods = navigationMethodsForMode(cfg.nextMode)
-      .filter(method => !continuingReplay || method === "scroll" || method === "button");
+      .filter(method => !inPageOnly || method === "scroll" || method === "button");
     navigation.index = 0;
     navigation.settleUntil = 0;
     navigation.reason = reason;
     navigation.type = type;
     navigation.startId = reel?.id || null;
-    navigation.startCode = reel?.code || currentReelCode();
+    navigation.startCode = type === "ad" && reel.codeSource !== "link" ? null : reel?.code || currentReelCode();
     navigation.startHref = location.href;
     navigation.startVideo = reel?.video || null;
     navigation.startSrc = reel?.src || null;
@@ -1092,8 +1217,12 @@
     if (touchStart?.until > Date.now() || manualGesture?.until > Date.now()) return "Manual scrolling";
     if (!reel) return "Waiting for video";
     const playback = videoPlayback.get(reel.video);
-    if (reel.video.seeking || playback?.userSeekUntil > Date.now()) return "Seeking";
-    if (cfg.respectPaused && reel.video.paused && !reel.video.ended) return "Video paused";
+    if (type === "ad") {
+      if (playback?.interactionUntil > Date.now() || playback?.userSeekUntil > Date.now()) return "Interacting with Reel";
+    } else {
+      if (reel.video.seeking || playback?.userSeekUntil > Date.now()) return "Seeking";
+      if (cfg.respectPaused && reel.video.paused && !reel.video.ended) return "Video paused";
+    }
     if (type === "long" && sameVisit(replayVisit, reel)) return "Replaying this Reel";
     if (type === "long" && sessionControl.protectedId === reel.id) return "Watching in full";
     if (!cfg.pauseOnDialogs) return null;
@@ -1274,6 +1403,10 @@
 
   function processCompletion(reel, reason) {
     if (!reason || manualGesture?.until > Date.now() || touchStart?.until > Date.now()) return false;
+    if (cfg.skipAds && sponsoredLabel(reel)) {
+      requestAdvance("sponsored Reel", "ad", false, reel);
+      return false;
+    }
     const playback = videoPlayback.get(reel.video);
     if (reel.video.seeking || playback?.userSeekUntil > Date.now()) return false;
     const visit = sameVisit(replayVisit, reel) ? replayVisit : sameVisit(freshArrival, reel) ? freshArrival : null;
@@ -1518,6 +1651,13 @@
     pillMiddleText = `${Math.floor(reel.currentTime)}/${durationText}s${isLong ? " long" : ""}`;
 
     if (updateNavigation(reel)) {
+      updateUI();
+      return;
+    }
+
+    if (cfg.skipAds && sponsoredLabel(reel)) {
+      statusText = automationBlockReason(reel, "ad") || "Sponsored Reel";
+      requestAdvance("sponsored Reel", "ad", false, reel);
       updateUI();
       return;
     }
@@ -1801,7 +1941,7 @@
     const reel = currentReel;
     if (!isReelsPage()) return { kind: "off", label: "Outside Reels" };
     if (runtimeError) return { kind: "error", label: runtimeError };
-    if (navigation.state !== "watching") return { kind: "busy", label: navigation.state === "loading" ? "Loading next Reel" : "Advancing to next Reel" };
+    if (navigation.state !== "watching") return { kind: "busy", label: navigation.state === "loading" ? "Loading next Reel" : navigation.type === "ad" ? "Skipping sponsored Reel" : "Advancing to next Reel" };
     if (navigation.failure && Date.now() < retryAfterAt) return { kind: "warning", label: navigation.failure };
     if (!cfg.enabled) return { kind: "off", label: "Automation off" };
     if (document.hidden && cfg.foregroundOnly) return { kind: "paused", label: "Background tab" };
@@ -2068,7 +2208,7 @@
       body.append(view);
     }
     ui.views.get("controls").append(
-      makeSection("Playback", makeToggle("Next when finished", "nextOnEnd"), makeToggle("Skip long Reels", "skipLong"),
+      makeSection("Playback", makeToggle("Next when finished", "nextOnEnd"), makeToggle("Skip long Reels", "skipLong"), makeToggle("Skip sponsored Reels", "skipAds"),
         makeFieldGrid(makeNumber("Maximum length (s)", "maxSeconds", 1, 1, 3600),
           makeNumber("Skip after (s)", "skipAfterSeconds", 0, 0.5, 300))),
       makeSection("Navigation", makeModeControl(),
@@ -2097,7 +2237,7 @@
     ui.statRows = new Map();
     for (const [key, label] of [
       ["totalWatchMs", "Time spent"], ["videosSeen", "Reels seen"], ["videosWatched", "Reels watched"],
-      ["skippedLong", "Long skipped"], ["autoNextEnd", "Finished next"], ["manualNext", "Manual next"], ["urlNext", "URL next"],
+      ["skippedLong", "Long skipped"], ["skippedAds", "Sponsored skipped"], ["autoNextEnd", "Finished next"], ["manualNext", "Manual next"], ["urlNext", "URL next"],
     ]) {
       const row = element("tr");
       const lifetime = element("td");
@@ -2237,7 +2377,7 @@
     ui.pauseSelect.disabled = timedPause;
     const active = deepActiveElement();
     if (active !== ui.pauseSelect) ui.pauseSelect.value = cfg.pauseMinutes;
-    for (const key of ["enabled", "nextOnEnd", "skipLong", "foregroundOnly", "respectPaused", "pauseOnDialogs", "countOnlyPlaying", "feedFallback", "urlReplaceHistory", "debug"]) {
+    for (const key of ["enabled", "nextOnEnd", "skipLong", "skipAds", "foregroundOnly", "respectPaused", "pauseOnDialogs", "countOnlyPlaying", "feedFallback", "urlReplaceHistory", "debug"]) {
       if (ui[key] && active !== ui[key]) ui[key].checked = Boolean(cfg[key]);
     }
     for (const key of ["maxSeconds", "skipAfterSeconds", "watchedAfterSeconds", "cooldownMs", "pollMs", "longSkipExemptAccounts"]) {

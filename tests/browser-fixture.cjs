@@ -26,14 +26,14 @@ function markup(layout, code) {
   'window.endReel=(index=0)=>{const v=document.querySelectorAll("video")[index];Object.assign(media.get(v),{ended:true,paused:true,currentTime:media.get(v).duration});v.dispatchEvent(new Event("ended"))};'+
   'document.querySelector("#native")?.addEventListener("click",()=>{window.nativeClicks++;'+(layout==='button'?'const a=document.querySelector("article a");a.href="/reel/'+following+'/";a.closest("article").dataset.code="'+following+'";wire(a.querySelector("video"),"'+following+'")':'')+'});</script>';
 }
-async function run(t,{layout='deck',settings={},route='/reels/'+current+'/',extra=''}={}) {
-  const context=await browser.newContext({viewport:{width:430,height:500},serviceWorkers:'block'});t.after(()=>context.close());
+async function run(t,{layout='deck',settings={},route='/reels/'+current+'/',extra='',fixture=null,viewport={width:430,height:500}}={}) {
+  const context=await browser.newContext({viewport,serviceWorkers:'block'});t.after(()=>context.close());
   const page=await context.newPage();const docs=[],errors=[];const bad=[];
   await context.route('**/*',async r=>{
     const url=new URL(r.request().url());
     if(r.request().resourceType()==='document'&&url.origin===domain) {
       docs.push(url.pathname);const code=url.pathname.match(/^\/reels?\/([a-z0-9]+)\//i)?.[1]||current;
-      return r.fulfill({contentType:'text/html',body:markup(layout,code)});
+      return r.fulfill({contentType:'text/html',body:fixture?fixture(code):markup(layout,code)});
     }
     bad.push(url.host);return r.abort();
   });
@@ -258,5 +258,93 @@ test('replay: do not skip a partial Reel merely because it once emitted ended',a
  await startPlayingReplay(page,0);await finishReel(page,0);
  await waitForCard(page,1);await assertStillOn(page,1,1000);
  await assertOneLoadAndNoButton(page,docs);
+});
+
+
+const adCodes=[current,following,last,fourth,fifth];
+function advertMarkup(kinds,routeCode) {
+ const ordered=[routeCode,...adCodes.filter(k=>k!==routeCode)];
+ const adBadges={ad:'Ad',sponsored:'Sponsored',hungarian:'Hirdetés',forced:'Ad'};
+ const cta='<a class="promo-action" href="https://landing.invalid/ad">Learn more</a>';
+ const html=kinds.map((kind,index)=>{
+  const badge=adBadges[kind]||'';
+  const note=badge?'<span class="badge">'+badge+'</span>':
+   kind==='hidden'?'<span class="badge" aria-hidden="true">Sponsored</span>':
+   kind==='organic-cta'?'<p class="badge">Sponsored by my fans? This is not an ad.</p>':
+   kind==='comment'?'<div class="comment" role="dialog" aria-label="Comments"><span>Ad</span></div>':
+   kind==='organic-caption'?'<p class="caption-copy">Ad</p>':'';
+  return '<article data-code="'+ordered[index]+'" data-kind="'+kind+'">'+
+    '<div class="surface">'+(kind==='forced'?'<video preload="none"></video>':'<a href="/reel/'+ordered[index]+'/"><video preload="none"></video></a>')+'</div>'+
+    '<aside class="details"><div class="handle"><a href="/exampleuser/">exampleuser</a></div>'+
+    ((kind==='ad'||kind==='organic-cta')?cta:kind==='forced'?'<button class="promo-action" aria-label="Next Reel">Learn more</button>':'')+
+    (kind!=='organic-caption'?'<p class="caption-copy">Some sample text for position.</p>':'')+note+'</aside></article>';
+ }).join('');
+ const instrumentation=String.raw`window.nativeClicks=0;window.adCtaClicks=0;window.scrollCalls=[];window.media=new Map();
+ for(const a of document.querySelectorAll('.promo-action'))a.addEventListener('click',e=>{window.adCtaClicks++;e.preventDefault()});
+ const deck=document.querySelector('#deck');
+ const scrollBy=deck.scrollBy.bind(deck);
+ deck.scrollBy=(...args)=>{window.scrollCalls.push(deck.scrollTop);return scrollBy(...args)};
+ for(const v of document.querySelectorAll('video')){
+  const a=v.closest('article'), m={ended:false,paused:['ad','sponsored','hungarian'].includes(a.dataset.kind),duration:4,currentTime:0.15,readyState:['ad','sponsored','hungarian','forced'].includes(a.dataset.kind)?1:4,currentSrc:'https://media.invalid/'+a.dataset.code+'.mp4',seeking:false};
+  media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}});
+ }`;
+ return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{margin:0;padding:0;background:#171719;color:#fff}#deck{width:660px;height:470px;overflow-y:auto;scroll-snap-type:y mandatory}article{width:660px;height:470px;position:relative;scroll-snap-align:start}.surface{position:absolute;left:300px;top:0;width:310px;height:470px}.surface a,video{display:block;width:310px;height:470px;background:#282c32}.details{position:absolute;box-sizing:border-box;left:10px;bottom:20px;width:280px;font:14px/1.35 Arial,sans-serif}.details a{color:white}.promo-action{display:block;width:200px;background:#443c64;margin-top:12px;padding:8px}.badge{display:block;font-size:12px;margin:0}.caption-copy{margin:10px 0}.comment{border:1px solid #444;margin-top:5px;padding:5px}</style><main><div id="deck">'+html+'</div></main><script>'+instrumentation+'</script>';
+}
+function runAd(t,kinds,settings={},extra='') {
+ return run(t,{fixture:code=>advertMarkup(kinds,code),settings:{skipLong:false,nextOnEnd:false,nextMode:'scroll',...settings},extra,viewport:{width:700,height:500}});
+}
+async function assertAdSurface(page,docs,count) {
+ await assertOneLoadAndNoButton(page,docs);
+ const observed=await page.evaluate(()=>({cta:window.adCtaClicks,attempts:window.scrollCalls.length,confirmed:JSON.parse(localStorage.getItem('igReelsAutoNext.v8.stats')||'{}').skippedAds||0}));
+ assert.equal(observed.cta,0,'must not click promo CTA');
+ assert.equal(observed.attempts,count,'at most one scroll dispatch per observed active ad');
+ assert.equal(observed.confirmed,count,'only confirmed advertised exits count as sponsored skips');
+}
+test('ads: short paused unready Reel with exact Ad badge and sibling caption/creator panel skips without CTA or URL',async t=>{
+ const {page,docs}=await runAd(t,['ad','organic']);
+ await waitForCard(page,1,3500);await assertStillOn(page,1,800);await assertAdSurface(page,docs,1);
+});
+test('ads: two labeled ads in order get exactly one gesture each and stop at first organic Reel',async t=>{
+ const {page,docs}=await runAd(t,['sponsored','hungarian','organic','organic']);
+ await waitForCard(page,2,5000);await assertStillOn(page,2,800);await assertAdSurface(page,docs,2);
+});
+test('ads: organic Learn more link, caption text about sponsorship, and adjacent hidden ad do not qualify',async t=>{
+ const {page,docs}=await runAd(t,['organic-cta','ad','organic']);
+ await assertStillOn(page,0,1250);await assertAdSurface(page,docs,0);
+});
+test('ads: Ad text in comments does not cause a skip even when comment/modal pausing is disabled',async t=>{
+ const {page,docs}=await runAd(t,['comment','organic'],{pauseOnDialogs:false});
+ await assertStillOn(page,0,1000);await assertAdSurface(page,docs,0);
+});
+test('ads: lone exact Ad caption and aria-hidden Sponsored text are not visible ad badges',async t=>{
+ const {page,docs}=await runAd(t,['organic-caption','hidden','organic']);
+ await assertStillOn(page,0,850);await assertAdSurface(page,docs,0);
+ await page.mouse.move(380,200);await page.mouse.wheel(0,470);await waitForCard(page,1);
+ await assertStillOn(page,1,1050);await assertAdSurface(page,docs,0);
+});
+test('ads: master switch off and explicit Skip ads off each keep a labeled Reel in place',async t=>{
+ const master=await runAd(t,['ad','organic'],{enabled:false});
+ const adSwitch=await runAd(t,['ad','organic'],{skipAds:false});
+ for(const {page,docs} of [master,adSwitch]) {
+  await page.bringToFront();await assertStillOn(page,0,850);await assertAdSurface(page,docs,0);
+ }
+});
+test('ads: timed pause keeps a labeled Reel visible, Resume applies the ad rule again',async t=>{
+ const seed='if(!sessionStorage.getItem("ad-paused")){sessionStorage.setItem("ad-paused","1");sessionStorage.setItem("igReelsAutoNext.v11.controls",JSON.stringify({pausedUntil:Date.now()+60000}));}';
+ const {page,docs}=await runAd(t,['ad','organic'],{},seed);
+ await assertStillOn(page,0,900);await assertAdSurface(page,docs,0);
+ await page.getByRole('button',{name:/settings$/i}).first().click();
+ await page.getByRole('button',{name:/^Resume/}).click();
+ await waitForCard(page,1,3500);await assertStillOn(page,1,800);await assertAdSurface(page,docs,1);
+});
+test('ads: ad-only layout in Scroll only cannot loop, touch the CTA, or load a fallback URL',async t=>{
+ const {page,docs}=await runAd(t,['ad']);
+ await assertStillOn(page,0,3300);await assertAdSurface(page,docs,0);
+});
+
+test('ads: a forced ad without its own Reel link never guesses an URL or clicks a next-looking CTA',async t=>{
+ const {page,docs}=await runAd(t,['forced'],{nextMode:'auto'});
+ await assertStillOn(page,0,2900);await assertAdSurface(page,docs,0);
+ assert.equal(await page.locator('.pill-progress').textContent(),'Next failed','reel was detected but correctly had no safe way to advance');
 });
 
