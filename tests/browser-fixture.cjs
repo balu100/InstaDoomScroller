@@ -610,3 +610,108 @@ for(const [kind,description] of [
  await assertCreatorCardStable(page,0,1200);await assertAdSurface(page,docs,0);
 });
 
+
+const diagSecrets=[
+ 'CaptionPrivateZZ7336','CreatorPrivateZX4291','QuerySignaturePrivateYP8218',
+ 'MetaPayloadPrivatePV9231','ClassPrivateTP2862','TitlePrivateLA1911',
+ 'AltPrivateOY7162','CookiePrivateRX2853','StoragePrivateLP4531',
+ 'https://media-identity.invalid/signed/VideoPrivateCC521','UntrustedTextGU7426',
+ 'AAA00000001','BBB00000002','CCC00000003', 'exampleairline',
+];
+function adDiagMarkup(kind,code) {
+ const html=desktopReelsMarkup(kind,code)
+   .replaceAll('Book now','Learn more')
+   .replaceAll('exampleairline','CreatorPrivateZX4291')
+   .replaceAll('Book your next flight with Example Airlines.','CaptionPrivateZZ7336 <strong>UntrustedTextGU7426</strong>')
+   .replace('class="desktop-pane"','class="desktop-pane ClassPrivateTP2862" data-user-value="MetaPayloadPrivatePV9231" title="TitlePrivateLA1911"')
+   .replace('<video>','<video aria-label="AltPrivateOY7162" data-auth-id="MetaPayloadPrivatePV9231">');
+ return html+'<script>document.cookie="diagnostic-test=CookiePrivateRX2853";sessionStorage.setItem("fixture-private-value","StoragePrivateLP4531");'+
+ 'const first=document.querySelector("video");Object.assign(window.media.get(first),{paused:true,currentSrc:"https://media-identity.invalid/signed/VideoPrivateCC521"});</script>';
+}
+function runAdDiag(t,kind,options={}) {
+ const {debug=false,denied=false}=options;
+ const setup='window.fixtureClipboard=[];window.fixtureLegacyCopies=0;'+
+   'Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText(value){window.fixtureClipboard.push(String(value));'+
+   (denied?'return Promise.reject(new Error("FixtureDenied"));':'return Promise.resolve();')+'}}});'+
+   'document.execCommand=()=>{window.fixtureLegacyCopies++;return false};'+
+   'sessionStorage.setItem("igReelsAutoNext.v11.controls",JSON.stringify({pausedUntil:Date.now()+60000}));';
+ return run(t,{fixture:code=>adDiagMarkup(kind,code),settings:{skipLong:false,nextOnEnd:false,nextMode:'scroll',debug},
+   route:'/reels/'+current+'/?sig=QuerySignaturePrivateYP8218',extra:setup,viewport:{width:1563,height:908}});
+}
+async function openAdDiag(page) {
+ await page.getByRole('button',{name:/settings$/i}).first().click();
+ await page.getByRole('tab',{name:'Diagnostics',exact:true}).click();
+}
+const diagButton=page=>page.getByRole('button',{name:/^copy ad diagnostics$/i});
+const diagCopies=page=>page.evaluate(()=>window.fixtureClipboard.slice());
+const diagSnapshot=page=>page.evaluate(()=>{
+ const details=document.querySelector('.desktop-pane'),feed=document.querySelector('main');
+ return {url:location.href,scroll:document.querySelector('#deck').scrollTop,native:window.nativeClicks,
+  cta:window.adCtaClicks,feed:feed.outerHTML,decor:details?.outerHTML||null};
+});
+function assertSanitizedAdDiagnostics(report) {
+ assert.equal(typeof report,'string');assert.ok(report.length>60&&report.length<7000,'report is useful and bounded');
+ assert.match(report,/12\.0\.6/,'include current script version');
+ assert.match(report,/viewport|geometry|rect/i,'bounded geometry or viewport is reported');
+ const viewport=report.split(/\r?\n/).find(line=>/^Viewport\b/i.test(line));
+ const bucket=viewport?.match(/\b(\d{3,4})\s*[x×,]\s*(\d{3,4})\b/i);
+ assert.ok(bucket&&Number(bucket[1])>=1400&&Number(bucket[1])<=1750&&Number(bucket[2])>=800&&Number(bucket[2])<=1000,'includes plausible coarse viewport dimensions');
+ assert.equal(Number(bucket[1]) % 100,0);assert.equal(Number(bucket[2]) % 100,0);
+ const rects=[...report.matchAll(/x (-?\d+)%, y (-?\d+)%, width (-?\d+)%, height (-?\d+)%/g)];
+ assert.ok(rects.length>0,'report contains quantized media/label geometry');
+ assert.ok(rects.flatMap(rect=>rect.slice(1).map(Number)).every(n=>n>=-100&&n<=200&&n%2===0),'all exported coordinates are bounded coarse percentages');
+ assert.doesNotMatch(report,/https?:\/\/|<\/?(?:div|span|video|script|iframe)\b/i,'no raw URLs or markup');
+ for(const secret of diagSecrets) assert.ok(!report.toLowerCase().includes(secret.toLowerCase()),'redacts '+secret);
+}
+test('ad diagnostics: opening Diagnostics with debug off makes no clipboard write',async t=>{
+ const {page,docs}=await runAdDiag(t,'rail',{debug:false});
+ assert.deepEqual(await diagCopies(page),[]);
+ await openAdDiag(page);await pause(500);
+ assert.equal(await diagButton(page).isVisible(),true,'explicit copy is available without enabling console debugging');
+ await diagButton(page).evaluate(el=>el.click());
+ await pause(250);
+ assert.deepEqual(await diagCopies(page),[],'opening or a synthetic click cannot write the clipboard');
+ assert.equal(await page.evaluate(()=>window.fixtureLegacyCopies),0);
+ await assertAdSurface(page,docs,0);
+});
+test('ad diagnostics: manually copies bounded, sanitized rejected-scope report without modifying the feed',async t=>{
+ const {page,docs}=await runAdDiag(t,'rail');
+ await openAdDiag(page);assert.deepEqual(await diagCopies(page),[]);
+ const before=await diagSnapshot(page);
+ await diagButton(page).click();await page.waitForFunction(()=>window.fixtureClipboard.length===1,{},{timeout:2000});
+ const [report]=await diagCopies(page);
+ assertSanitizedAdDiagnostics(report);
+ assert.match(report,/^Result: No confirmed badge in the bounded probe\.$/m);
+ assert.match(report,/^(?:Side badge|Side CTA): .*excluded host/im,'report contains detector-rejection reasons');
+ assert.match(report,/scope|navigation|context|pane|rail|nav\b/i,'report contains the useful scope/context reason');
+ assert.deepEqual(await diagSnapshot(page),before);
+ await assertAdSurface(page,docs,0);
+});
+test('ad diagnostics: a known positive reports a match but does not advance, open a CTA, or copy until clicked',async t=>{
+ const {page,docs}=await runAdDiag(t,'deep');
+ await openAdDiag(page);assert.deepEqual(await diagCopies(page),[]);
+ const before=await diagSnapshot(page);
+ await diagButton(page).click();await page.waitForFunction(()=>window.fixtureClipboard.length===1,{},{timeout:2000});
+ const [report]=await diagCopies(page);
+ assertSanitizedAdDiagnostics(report);
+ assert.match(report,/^Result:\s*Confirmed by (?:Card badge|Side badge \+ CTA)\s*$/im,'report explicitly matches a supported ad method');
+ assert.deepEqual(await diagSnapshot(page),before);
+ assert.equal(await page.evaluate(()=>window.fixtureLegacyCopies),0);
+ await assertAdSurface(page,docs,0);
+});
+test('ad diagnostics: clipboard denial exposes same private-safe report in a readable manual fallback',async t=>{
+ const {page,docs}=await runAdDiag(t,'rail',{denied:true});
+ await openAdDiag(page);assert.deepEqual(await diagCopies(page),[]);
+ const before=await diagSnapshot(page);
+ await diagButton(page).click();await page.waitForFunction(()=>window.fixtureClipboard.length===1,{},{timeout:2000});
+ const [report]=await diagCopies(page);
+ assertSanitizedAdDiagnostics(report);
+ const fallback=page.getByRole('textbox',{name:'Ad diagnostics report'});
+ await fallback.waitFor({state:'visible',timeout:3300});
+ assert.equal(await fallback.inputValue(),report);
+ assert.equal(await fallback.evaluate(el=>el.readOnly),true);
+ assert.ok(await fallback.evaluate(el=>el.selectionEnd>el.selectionStart||document.activeElement===el||el.getRootNode().activeElement===el),'manual report can be focused and selected');
+ assert.deepEqual(await diagSnapshot(page),before);
+ await assertAdSurface(page,docs,0);
+});
+

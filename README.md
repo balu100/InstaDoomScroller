@@ -13,7 +13,7 @@
 ## Controls
 
 - **Next when finished** advances when the Reel ends or naturally loops. **Next now** advances manually, even with automation paused.
-- **Skip sponsored Reels** is on by default and skips clearly labeled Reel ads, including image-only placements, independently of the duration limit or end-of-video setting. It moves past ads in the current feed without loading another page or clicking a call-to-action. Turn it off in **Controls** if you want to keep ads in the feed. For video ads, a separate Ad badge under the creator and caption can also be enough without a call-to-action. If an ad stays visible, **Diagnostics → Ad detection** shows whether its badge was recognized. A Reel opened directly may not show the same ad label as its in-feed placement.
+- **Skip sponsored Reels** is on by default and skips clearly labeled Reel ads, including image-only placements, independently of the duration limit or end-of-video setting. It moves past ads in the current feed without loading another page or clicking a call-to-action. Turn it off in **Controls** if you want to keep ads in the feed. For video ads, a separate Ad badge under the creator and caption can also be enough without a call-to-action. If an ad stays visible, **Diagnostics → Ad detection** shows whether its badge was recognized. A Reel opened directly may not show the same ad label as its in-feed placement. Use **Diagnostics → Copy ad diagnostics** while the missed ad is still visible to copy a report about which checks passed. It includes no Reel links, profile names, or captions, and does not send anything automatically.
 - **Skip long Reels** skips videos longer than **30 seconds** once playback reaches **2 seconds** by default. Change these thresholds or turn off the rule in **Controls**.
 - **Watch in full** exempts the current Reel from the length limit. **Next when finished** still applies. Use **Never skip long from** to exempt specific accounts from length-based skipping.
 - **Pause automation** temporarily pauses automatic advances for **2, 5, or 15 minutes**. To keep it off until you turn it back on, use the panel’s on/off toggle.
@@ -50,6 +50,6 @@ npx playwright install chromium
 node --test tests/browser-fixture.cjs
 ```
 
-The tests run the full userscript on simulated Reels pages in Chromium without an Instagram account. They do not verify Instagram’s live, signed-in interface. If the site layout changes or a Reel won’t advance, include the navigation mode and what **Diagnostics** shows when you [report an issue](https://github.com/balu100/InstaDoomScroller/issues). Remove Reel links or account names before sharing a screenshot.
+The tests run the full userscript on simulated Reels pages in Chromium without an Instagram account. They do not verify Instagram’s live, signed-in interface. If the site layout changes or a Reel won’t advance, include your navigation mode when you [report an issue](https://github.com/balu100/InstaDoomScroller/issues). For a missed ad, use **Copy ad diagnostics** instead of sharing the full Diagnostics panel.
 
 Unofficial userscript. Not affiliated with Instagram or Meta.

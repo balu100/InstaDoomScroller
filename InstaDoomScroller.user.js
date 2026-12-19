@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.5
+// @version      12.0.6
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.5";
+  const VERSION = "12.0.6";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -807,13 +807,18 @@
     return elementIsVisible(element);
   }
 
-  function distinctAdAction(label, pane, scope) {
+  function distinctAdAction(label, pane, scope, trace = null) {
     if (pane.contains(scope.querySelector("video"))) return false;
     for (const action of pane.querySelectorAll(AD_CONTROL_SELECTOR)) {
       if (action.contains(label) || label.contains(action) ||
           ![action.textContent, action.getAttribute("aria-label")].some(value => AD_ACTIONS.has(labelText(value))) ||
           !visibleAdText(action, scope)) continue;
       const a = action.getBoundingClientRect(), l = label.getBoundingClientRect();
+      if (trace) {
+        const word = [action.textContent, action.getAttribute("aria-label")].map(labelText).find(value => AD_ACTIONS.has(value));
+        trace.candidate("Local CTA", word, action, a);
+        trace.note("Local", a.bottom <= l.top + 2 ? "CTA above badge" : a.top >= l.bottom - 2 ? "CTA below badge" : "CTA overlaps badge vertically");
+      }
       // A separate nearby reader-facing control, not a caption containing the words.
       if ((a.bottom <= l.top + 2 || a.top >= l.bottom - 2) &&
           Math.max(a.top - l.bottom, l.top - a.bottom) <= Math.min(300, innerHeight * 0.6)) return true;
@@ -821,13 +826,24 @@
     return false;
   }
 
-  function localSponsoredLabel(reel) {
-    if (!reel?.video || !(reel.visibility?.ratio >= 0.50)) return null;
+  function localSponsoredLabel(reel, trace = null) {
+    if (!reel?.video || !(reel.visibility?.ratio >= 0.50)) {
+      trace?.note("Local", !reel?.video ? "No video; image uses side evidence" : "Video is below the local visibility threshold");
+      return null;
+    }
     const video = reel.video, v = video.getBoundingClientRect();
     for (let scope = video.parentElement, depth = 0; scope && depth < 8; scope = scope.parentElement, depth++) {
-      if (scope.matches('body, html, main, [role="main"], [role="feed"], [role="list"]') ||
-          scope.querySelectorAll("video").length !== 1) break;
-      if (scope.matches(AD_EXCLUDED_REGION)) break;
+      const boundary = scope.matches('body, html, main, [role="main"], [role="feed"], [role="list"]');
+      const count = boundary && !trace ? 0 : scope.querySelectorAll("video").length;
+      if (trace) trace.note("Local scope", "Depth " + depth + " • " + adDiagnosticTag(scope) + " • video elements " + Math.min(count, 20));
+      if (boundary || count !== 1) {
+        trace?.note("Local", "Stopped at feed boundary or scope without exactly one video");
+        break;
+      }
+      if (scope.matches(AD_EXCLUDED_REGION)) {
+        trace?.note("Local", "Stopped at an excluded caption, dialog, or navigation scope");
+        break;
+      }
       let inspected = 0;
       for (const label of scope.querySelectorAll(AD_TEXT_SELECTOR)) {
         if (++inspected > 180) break;
@@ -835,10 +851,20 @@
         // account link, a button, or an adjacent/hidden card's text.
         const article = label.closest('article, [role="article"]');
         const sidebar = label.closest('aside, [role="complementary"]');
-        if ((article && !article.contains(video)) || (sidebar && !sidebar.contains(video) && !article?.contains(video)) ||
-            label.children.length || label.closest(AD_CONTROL_SELECTOR) ||
-            !AD_LABELS.has(labelText(label.textContent))) continue;
-        if (!visibleAdText(label, scope)) continue;
+        const unsuitable = (article && !article.contains(video)) || (sidebar && !sidebar.contains(video) && !article?.contains(video)) ||
+          label.children.length || label.closest(AD_CONTROL_SELECTOR);
+        if (unsuitable && !trace) continue;
+        const exact = labelText(label.textContent);
+        if (!AD_LABELS.has(exact)) continue;
+        if (trace && !label.children.length) trace.candidate("Local badge", exact, label, label.getBoundingClientRect());
+        if (unsuitable) {
+          trace?.note("Local", "Badge not an independent leaf in the active card");
+          continue;
+        }
+        if (!visibleAdText(label, scope)) {
+          trace?.note("Local", "Badge hidden, clipped, or inside an excluded region");
+          continue;
+        }
         // A two-letter badge can still occupy a full-width metadata row.
         // Measure the visible glyph bounds, not that row's layout width.
         const range = document.createRange();
@@ -847,19 +873,30 @@
         const r = glyphs.width && glyphs.height ? glyphs : label.getBoundingClientRect();
         if (r.height > 55 || r.width > 200 || r.bottom < v.top - 24 || r.top > v.bottom + 24 ||
             r.right < v.left - Math.min(350, innerWidth * 0.6) ||
-            r.left > v.right + Math.min(350, innerWidth * 0.6)) continue;
-        const text = labelText(label.textContent);
+            r.left > v.right + Math.min(350, innerWidth * 0.6)) {
+          trace?.note("Local", "Visible badge outside the card's size or position limits");
+          continue;
+        }
+        const text = exact;
         let pane = label;
         while (pane.parentElement && pane.parentElement !== scope) pane = pane.parentElement;
-        if (pane.contains(video)) continue; // Check at the common one-media wrapper instead.
+        if (pane.contains(video)) {
+          trace?.note("Local", "Badge and video still share the same branch at this depth");
+          continue;
+        }
+        trace?.note("Local pane", adDiagnosticTag(pane));
         const strong = labelText(label.getAttribute("aria-label")) === text ||
           Boolean(label.closest('[data-testid="ad-label"], [data-testid="sponsored-label"], [data-testid="sponsored-badge"]'));
         // Generic "Ad" could be a caption that happens to say just that.
         // Require independent badge semantics or a separate CTA in its pane.
-        if (strong || !SHORT_AD_LABELS.has(text) || distinctAdAction(label, pane, scope)) return { text, pane, method: "Card badge" };
-        const proof = videoFooterProof({ host: label, rect: r, value: text }, pane, reel);
+        if (strong || !SHORT_AD_LABELS.has(text) || distinctAdAction(label, pane, scope, trace)) {
+          trace?.note("Local", "Matched explicit badge or independent action");
+          return { text, pane, method: "Card badge" };
+        }
+        trace?.note("Local", "Short badge needs more evidence: no qualifying independent CTA");
+        const proof = videoFooterProof({ host: label, rect: r, value: text }, pane, reel, trace);
         if (proof) {
-          const result = ownAdEvidence(reel, { text, pane, badge: label, action: proof.control, method: "Video footer badge" });
+          const result = ownAdEvidence(reel, { text, pane, badge: label, action: proof.control, method: "Video footer badge" }, trace);
           if (result) return result;
         }
       }
@@ -870,21 +907,37 @@
   const SIDE_PANE_BOUNDARY = 'body, html, main, [role="main"], [role="feed"], [role="list"], [role="dialog"], nav, header';
   const CTA_CONTROL_SELECTOR = 'button, a[href], [role="button"], [role="link"], [tabindex]';
 
-  function screenAdText(node) {
+  function screenAdText(node, trace = null, kind = "", word = "") {
     const host = node.parentElement;
     if (!host || !host.isConnected || host.closest('script, style, noscript, template') ||
         host.closest(AD_EXCLUDED_REGION) || host.closest('[aria-label*="comments" i]') ||
-        labelText(host.textContent) !== labelText(node.nodeValue)) return null;
+        labelText(host.textContent) !== labelText(node.nodeValue)) {
+      trace?.note(kind, "Exact text is embedded or inside a hidden, caption, comment, or excluded host");
+      return null;
+    }
     const range = document.createRange();
     range.selectNodeContents(node);
     const rect = range.getBoundingClientRect();
+    trace?.candidate(kind, word, host, rect);
     if (rect.left < 0 || rect.top < 0 || rect.right > innerWidth || rect.bottom > innerHeight ||
-        rect.width < 5 || rect.height < 6 || rect.height > 55) return null;
-    if (!visibleAdText(host, host)) return null;
+        rect.width < 5 || rect.height < 6 || rect.height > 55) {
+      trace?.note(kind, "Exact text is off-screen, clipped, or outside the glyph-size limits");
+      return null;
+    }
+    if (!visibleAdText(host, host)) {
+      trace?.note(kind, "Exact text is not visibly painted or is clipped by an ancestor");
+      return null;
+    }
     // A clipped caption portaled into the page can still have off-pane text
     // coordinates. Require the glyph center to actually be hit-test visible.
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    return hit && (host.contains(hit) || hit.contains(host)) ? { host, rect } : null;
+    if (!hit || (!host.contains(hit) && !hit.contains(host))) {
+      if (trace) trace.note(kind, hit === ui.root ? "Glyph center is covered by the settings panel" :
+        "Glyph center did not hit its element; another layer or clipping intervenes");
+      return null;
+    }
+    trace?.note(kind, "Glyph center hit its element");
+    return { host, rect };
   }
 
   function sideForText(text, videoRect) {
@@ -895,41 +948,70 @@
     return null;
   }
 
-  function adSideAlignment(badge, action, videoRect) {
+  function adSideAlignment(badge, action, videoRect, trace = null) {
     const side = sideForText(badge, videoRect);
-    if (!side || sideForText(action, videoRect) !== side) return null;
+    if (!side || sideForText(action, videoRect) !== side) {
+      trace?.note("Side alignment", "Badge and supporting control not in the same side lane of the media");
+      return null;
+    }
     const b = badge.rect, a = action.rect;
+    trace?.note("Side order", a.bottom < b.top ? "Supporting control above badge" : "Supporting control not above badge");
     if (b.top < videoRect.top + videoRect.height * 0.52 ||
         b.bottom > videoRect.bottom + Math.min(92, videoRect.height * 0.12) ||
         a.top < videoRect.top + videoRect.height * 0.30 ||
         b.top - a.bottom < 8 ||
         b.top - a.bottom > Math.min(330, videoRect.height * 0.50) ||
-        Math.min(Math.abs(b.left - a.left), Math.abs(b.right - a.right)) > 76) return null;
+        Math.min(Math.abs(b.left - a.left), Math.abs(b.right - a.right)) > 76) {
+      trace?.note("Side alignment", "Vertical band, gap, or horizontal alignment outside limits");
+      return null;
+    }
+    trace?.note("Side alignment", "Supporting control is geometrically aligned");
     return side;
   }
 
-  function commonMetadataPane(badge, action, video, side, videoRect, activeCode) {
+  function commonMetadataPane(badge, action, video, side, videoRect, activeCode, trace = null) {
     let pane = badge.host.parentElement;
     for (let depth = 0; pane && depth < 9; depth++, pane = pane.parentElement) {
-      if (pane.matches(SIDE_PANE_BOUNDARY) || pane.contains(video)) return null;
+      if (pane.matches(SIDE_PANE_BOUNDARY) || pane.contains(video)) {
+        trace?.note("Association", "Common scope reached the main feed or contained the media; no bounded shared pane");
+        return null;
+      }
       if (!pane.contains(action.host)) continue;
       const article = pane.closest('article, [role="article"]');
       if (pane.querySelector("video") || (article?.querySelector("video") && !article.contains(video)) ||
-          pane.closest('[aria-label*="comments" i]')) return null;
+          pane.closest('[aria-label*="comments" i]')) {
+        trace?.note("Association", "Common pane belongs to comments or another media card");
+        return null;
+      }
       const scopeBox = pane.getBoundingClientRect();
       if (scopeBox.width) {
         if (scopeBox.width > Math.max(460, innerWidth * 0.48) ||
-            (side === "left" ? videoRect.left - scopeBox.right : scopeBox.left - videoRect.right) > 105) return null;
-      } else if (getComputedStyle(pane).display !== "contents") return null;
+            (side === "left" ? videoRect.left - scopeBox.right : scopeBox.left - videoRect.right) > 105) {
+          trace?.note("Association", "Metadata pane is wider or farther from the media than allowed");
+          return null;
+        }
+      } else if (getComputedStyle(pane).display !== "contents") {
+        trace?.note("Association", "Metadata pane has no measurable box");
+        return null;
+      }
       // Guard broad, detached rails that happen to carry both words. A real
       // pane pairs a small metadata subtree, not a document-wide search hit.
-      if (pane.querySelectorAll("*").length > 160) return null;
+      const count = pane.querySelectorAll("*").length;
+      if (count > 160) {
+        trace?.note("Association", "Shared pane contains too many descendant elements");
+        return null;
+      }
+      trace?.note("Association", "Shared pane " + adDiagnosticTag(pane) + " • descendants " + count);
       for (const link of pane.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"]')) {
         const linkedCode = reelCodeFromUrlLike(link.href);
-        if (linkedCode && linkedCode !== activeCode) return null;
+        if (linkedCode && linkedCode !== activeCode) {
+          trace?.note("Association", "A different Reel link conflicts with the active media");
+          return null;
+        }
       }
       return pane;
     }
+    trace?.note("Association", "No shared metadata pane within the search depth");
     return null;
   }
 
@@ -1002,28 +1084,42 @@
     return box.width > 35 && box.height >= 8 ? box : visible.rect;
   }
 
-  function videoFooterProof(badge, pane, reel) {
+  function videoFooterProof(badge, pane, reel, trace = null) {
     if (!reel?.video || !pane || pane.contains(reel.video) ||
-        pane.querySelector("video") || pane.querySelectorAll("*").length > 160) return null;
+        pane.querySelector("video") || pane.querySelectorAll("*").length > 160) {
+      trace?.note("Footer", !reel?.video ? "No-CTA footer path is video-only" : "Scope contains media or is too broad");
+      return null;
+    }
     const row = dedicatedFooterRow(badge, pane);
     const badgeBranch = row && paneBranch(pane, row);
+    trace?.note("Footer", badgeBranch ? "Independent badge row: yes" : "Independent badge row: no");
     if (!badgeBranch) return null;
     // The entire badge branch is independently dedicated to disclosure, not
     // a final line of someone's caption or account text.
-    if (labelText(badgeBranch.textContent) !== badge.value) return null;
+    if (labelText(badgeBranch.textContent) !== badge.value) {
+      trace?.note("Footer", "Badge not alone in its independent branch");
+      return null;
+    }
     const activeCode = reel.code || currentReelCode();
     const authorLinks = [];
     for (const link of pane.querySelectorAll('a[href]')) {
       const code = reelCodeFromUrlLike(link.href);
-      if (code && code !== activeCode) return null;
+      if (code && code !== activeCode) {
+        trace?.note("Footer", "Another Reel link conflicts with the active media");
+        return null;
+      }
       if (badgeBranch.contains(link)) continue;
       const rect = displayedProfile(link);
       if (rect && visibleAdText(link, pane)) authorLinks.push({ link, rect });
     }
+    trace?.note("Footer", authorLinks.length === 1 ? "One visible same-origin author profile: yes" : "One visible same-origin author profile: no");
     if (authorLinks.length !== 1) return null;
     const { link: profile, rect: a } = authorLinks[0], b = badge.rect;
     if (a.bottom > b.top - 18 || b.top - a.bottom > Math.min(290, innerHeight * 0.44) ||
-        Math.abs(a.left - b.left) > 102) return null;
+        Math.abs(a.left - b.left) > 102) {
+      trace?.note("Footer", "Author row not aligned above badge");
+      return null;
+    }
     const controls = [...pane.querySelectorAll(CTA_CONTROL_SELECTOR)].filter(control => {
       if (control.contains(profile) || profile.contains(control) || badgeBranch.contains(control) ||
           control.closest('a[href]') === profile ||
@@ -1034,6 +1130,7 @@
         f.left >= a.left - 10 && f.left - a.right < 155;
     });
     const distinct = controls.filter(el => !controls.some(child => child !== el && el.contains(child)));
+    trace?.note("Footer", distinct.length === 1 ? "Distinct Follow or Following control: yes" : "Distinct Follow or Following control: no");
     if (distinct.length !== 1) return null;
     const control = distinct[0];
     for (const caption of pane.querySelectorAll('p, span, [dir="auto"], div')) {
@@ -1042,76 +1139,116 @@
           caption.contains(row) || row.contains(caption)) continue;
       const c = readableCaptionBox(caption, pane);
       if (c && c.top >= a.bottom - 3 && c.bottom <= b.top - 3 && Math.abs(c.left - b.left) <= 68) {
+        trace?.note("Footer", "Separate visible caption between author and badge: yes");
         return { profile, control, rect: a };
       }
     }
+    trace?.note("Footer", "Separate visible caption between author and badge: no");
     return null;
   }
 
-  function uniqueVideoFooterPane(badge, reel, videoRect, competingVideos) {
+  function uniqueVideoFooterPane(badge, reel, videoRect, competingVideos, trace = null) {
     const side = sideForText(badge, videoRect);
     if (!reel?.video || !side) return null;
     for (let pane = badge.host.parentElement, depth = 0; pane && depth < 9; pane = pane.parentElement, depth++) {
       if (pane.matches(SIDE_PANE_BOUNDARY) || pane.contains(reel.video)) break;
-      const proof = videoFooterProof(badge, pane, reel);
+      const proof = videoFooterProof(badge, pane, reel, trace);
       if (!proof) continue;
       const peer = { host: proof.profile, rect: proof.rect };
-      if (adSideAlignment(badge, peer, videoRect) !== side ||
-          competingVideos.some(other => adSideAlignment(badge, peer, other.rect))) return null;
-      const paired = commonMetadataPane(badge, peer, reel.video, side, videoRect, reel.code || currentReelCode());
+      if (adSideAlignment(badge, peer, videoRect, trace) !== side) return null;
+      if (competingVideos.some(other => adSideAlignment(badge, peer, other.rect))) {
+        trace?.note("Association", "A different visible video fits the same footer");
+        return null;
+      }
+      const paired = commonMetadataPane(badge, peer, reel.video, side, videoRect, reel.code || currentReelCode(), trace);
       if (paired !== pane) return null;
       return { text: badge.value, pane, badge: badge.host, action: proof.control, method: "Side video footer badge" };
     }
     return null;
   }
 
-  function sidePaneAdLabel(reel) {
+  function sidePaneAdLabel(reel, trace = null) {
     const video = reelAnchor(reel);
     if (!isReelsPage() || !video || !(reel.visibility?.ratio >= 0.64) ||
-        !document.body || !document.createTreeWalker || document.hidden) return null;
+        !document.body || !document.createTreeWalker || document.hidden) {
+      trace?.note("Side", "Required active, sufficiently visible portrait media or foreground Reels page is absent");
+      return null;
+    }
     const videoRect = reel.kind === "static-ad" ? reel.visibility.rect : video.getBoundingClientRect();
-    if (videoRect.height < 250 || videoRect.width > videoRect.height * 1.28) return null;
+    if (videoRect.height < 250 || videoRect.width > videoRect.height * 1.28) {
+      trace?.note("Side", "Active media is too small or not portrait");
+      return null;
+    }
     const text = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     const badges = [], actions = [];
     for (let node = text.nextNode(), n = 0; node && n < 18000; node = text.nextNode(), n++) {
       if (node.nodeValue.length > 65) continue;
       const value = labelText(node.nodeValue);
       if (!AD_LABELS.has(value) && !AD_ACTIONS.has(value)) continue;
-      const item = screenAdText(node);
-      if (!item || !sideForText(item, videoRect)) continue;
+      const item = screenAdText(node, trace, AD_LABELS.has(value) ? "Side badge" : "Side CTA", value);
+      if (!item) continue;
+      if (!sideForText(item, videoRect)) {
+        trace?.note("Side", "Exact badge or CTA is outside the permitted lane next to active media");
+        continue;
+      }
       if (AD_LABELS.has(value)) {
         if (!item.host.closest(AD_CONTROL_SELECTOR)) badges.push({ ...item, value });
       } else actions.push(item);
-      if (badges.length > 10 || actions.length > 10) return null;
+      if (badges.length > 10 || actions.length > 10) {
+        trace?.note("Side", "Too many visible candidates to associate unambiguously");
+        return null;
+      }
     }
 
     const qualifyingPanes = new Map();
     const competingVideos = [...document.querySelectorAll("video")]
       .filter(el => el !== video)
       .map(el => rectVisibility(el)).filter(item => item && item.ratio >= 0.30);
+    if (trace) trace.note("Side", "Lane candidates: " + badges.length + " badges, " + actions.length +
+      " CTA controls • other visible video elements " + Math.min(competingVideos.length, 20));
+    if (trace && !badges.length) trace.note("Side", "No visible exact badge qualified for the side lane");
+    if (trace && !actions.length) trace.note("Side", "No recognized visible CTA in the side lane");
     for (const badge of badges) {
-      const footer = uniqueVideoFooterPane(badge, reel, videoRect, competingVideos);
+      const footer = uniqueVideoFooterPane(badge, reel, videoRect, competingVideos, trace);
       if (footer) qualifyingPanes.set(footer.pane, footer);
-      if (qualifyingPanes.size > 1) return null;
+      if (qualifyingPanes.size > 1) {
+        trace?.note("Association", "Multiple plausible metadata panes");
+        return null;
+      }
       for (const action of actions) {
-        const side = adSideAlignment(badge, action, videoRect);
-        if (!side || competingVideos.some(other => adSideAlignment(badge, action, other.rect))) continue;
-        const pane = commonMetadataPane(badge, action, video, side, videoRect, reel.code || currentReelCode());
-        if (!pane || !visibleActionControl(action, pane)) continue;
+        const side = adSideAlignment(badge, action, videoRect, trace);
+        if (!side) continue;
+        if (competingVideos.some(other => adSideAlignment(badge, action, other.rect))) {
+          trace?.note("Association", "A different visible video fits the same badge and CTA");
+          continue;
+        }
+        const pane = commonMetadataPane(badge, action, video, side, videoRect, reel.code || currentReelCode(), trace);
+        if (!pane) continue;
+        if (!visibleActionControl(action, pane)) {
+          trace?.note("Association", "Exact CTA text was not a visible, independent enabled control");
+          continue;
+        }
         qualifyingPanes.set(pane, { text: badge.value, pane, badge: badge.host, action: action.host, method: "Side badge + CTA" });
-        if (qualifyingPanes.size > 1) return null;
+        if (qualifyingPanes.size > 1) {
+          trace?.note("Association", "Multiple plausible metadata panes");
+          return null;
+        }
       }
     }
     return qualifyingPanes.values().next().value || null;
   }
 
-  function ownAdEvidence(reel, result) {
+  function ownAdEvidence(reel, result, trace = null) {
     if (!result) return null;
     const anchor = reelAnchor(reel), identity = `${reel.id}|${reel.src}`;
     const owner = detachedBadgeOwners.get(result.badge);
     if ((owner && (owner.anchor !== anchor || owner.identity !== identity)) ||
-        (!owner && navigation.state !== "watching" && navigation.startAnchor !== anchor && reel.kind !== "static-ad")) return null;
-    if (!owner) detachedBadgeOwners.set(result.badge, { anchor, identity });
+        (!owner && navigation.state !== "watching" && navigation.startAnchor !== anchor && reel.kind !== "static-ad")) {
+      trace?.note("Association", owner ? "Badge is attached to a different or previous media item" : "New badge association withheld while navigation settles");
+      return null;
+    }
+    if (!owner && !trace) detachedBadgeOwners.set(result.badge, { anchor, identity });
+    trace?.note("Association", owner ? "Badge belongs to the active media item" : "Badge could be associated with active media; read-only probe did not attach it");
     return result;
   }
 
@@ -1140,6 +1277,163 @@
       return found;
     }
     return linkedSideEvidence(reel);
+  }
+
+  function adDiagnosticTag(el) {
+    const name = el?.tagName?.toLowerCase();
+    const tag = ["a", "article", "aside", "body", "button", "canvas", "div", "footer", "header", "html", "img",
+      "li", "main", "nav", "p", "section", "small", "span", "ul", "video"].includes(name) ? name : "element";
+    const role = el?.getAttribute("role");
+    return ["article", "button", "complementary", "dialog", "feed", "img", "link", "list", "main", "menu", "note",
+      "region", "toolbar"].includes(role) ? `${tag} (role ${role})` : tag;
+  }
+
+  function adDiagnosticRect(rect) {
+    if (!rect) return "not measurable";
+    const coarse = (value, size) => `${Math.max(-100, Math.min(200,
+      Math.round(value / Math.max(1, size) * 50) * 2))}%`;
+    return `x ${coarse(rect.left, innerWidth)}, y ${coarse(rect.top, innerHeight)}, width ${coarse(rect.width, innerWidth)}, height ${coarse(rect.height, innerHeight)}`;
+  }
+
+  function diagnosticReelsSnapshot() {
+    // Read the current selection when it still exists. Do not call the
+    // operational selector, which can bind video identities to the route.
+    const active = reelAnchor(currentReel);
+    const clips = new Map();
+    if (active && isReelsPage()) {
+      const visible = rectVisibility(active, clips);
+      if (visible && visible.ratio >= 0.25) return { ...currentReel, visibility:
+        currentReel.video ? visible : staticFrame(active, visible, clips) };
+    }
+    const videos = [...document.querySelectorAll("video")].map(video => ({ video, visibility: rectVisibility(video, clips) }))
+      .filter(item => item.visibility && item.visibility.ratio >= 0.25 && item.visibility.visibleArea >= 1000)
+      .sort((a, b) => b.visibility.visibleArea - a.visibility.visibleArea ||
+        a.visibility.centerDistance - b.visibility.centerDistance);
+    if (videos.length) {
+      const { video, visibility } = videos[0];
+      const src = video.currentSrc || video.src || "";
+      const linkCode = reelCodeFromUrlLike(nearestReelLink(video)?.href);
+      const known = videoBindings.get(video);
+      const code = linkCode || (known?.src === src ? known.code : null);
+      const id = code ? `code:${code}` : src ? `src:${src}` : `video:${videoElementIds.get(video) || "unknown"}`;
+      return { video, id, src, code, visibility, diagnosticOnly: true };
+    }
+    const images = [...document.querySelectorAll('main img, [role="main"] img, main canvas, [role="main"] canvas')]
+      .filter(el => el.tagName === "IMG" ? el.complete && el.naturalWidth > 0 : el.width > 0 && el.height > 0)
+      .filter(el => !el.closest(AD_EXCLUDED_REGION))
+      .map(anchor => ({ anchor, visibility: rectVisibility(anchor, clips) }))
+      .filter(item => {
+        if (!item.visibility || item.visibility.ratio < 0.66 || item.visibility.visibleArea < 32000) return false;
+        const r = item.visibility.rect, cx = r.left + r.width * 0.5;
+        return r.height >= 270 && r.width >= 145 && r.width <= r.height * 1.26 &&
+          cx >= innerWidth * 0.23 && cx <= innerWidth * 0.77;
+      })
+      .sort((a, b) => b.visibility.visibleArea - a.visibility.visibleArea ||
+        a.visibility.centerDistance - b.visibility.centerDistance);
+    if (!images.length) return null;
+    const { anchor, visibility } = images[0], saved = staticBindings.get(anchor);
+    return { kind: "static-ad", anchor, video: null, id: saved ? `static-ad:${saved.generation}` : "diagnostic-static",
+      src: "", code: null, visibility: staticFrame(anchor, visibility, clips), diagnosticOnly: true };
+  }
+
+  function collectAdDiagnostics() {
+    const title = `InstaDoomScroller ad diagnostics • v${VERSION}`;
+    const bucket = size => Math.max(100, Math.round(size / 100) * 100);
+    const state = [
+      "automation " + (cfg.enabled ? "on" : "off"),
+      "sponsored skip " + (cfg.skipAds ? "on" : "off"),
+      "timed pause " + (sessionControl.pausedUntil > Date.now() ? "on" : "off"),
+      document.hidden ? "background tab" : "visible tab",
+      navigation.state === "watching" ? "no transition pending" : "transition pending",
+    ];
+    const header = [title, `Viewport: approximately ${bucket(innerWidth)} × ${bucket(innerHeight)} CSS px (coordinates below are rounded percentages)`,
+      "State: " + state.join("; "), "Only fixed signals and coarse layout are included; not page text or identifiers."];
+    if (!isReelsPage() || document.hidden) {
+      return [...header, "Result: Not checked; foreground Reels view unavailable."].join("\n");
+    }
+    const reel = diagnosticReelsSnapshot();
+    if (!reel) return [...header, "Item: No sufficiently visible video or portrait image.", "Result: No active media to examine."].join("\n");
+    const anchor = reelAnchor(reel);
+    const kind = reel.video ? "video" : "static image candidate";
+    header.push("Item: " + kind + " • " + adDiagnosticTag(anchor) + " • " + adDiagnosticRect(reel.visibility.rect) +
+      (reel.video ? " • media " + (reel.video.paused ? "paused" : "playing") + " • readyState " +
+        Math.min(4, Math.max(0, Math.round(reel.video.readyState || 0))) : " • no video readiness"));
+    if (reel.diagnosticOnly) header.push("Item source: visible layout snapshot; no active association was changed.");
+    const block = automationBlockReason(reel, "ad");
+    if (block) header.push("Ad dispatch guard: " + block);
+    const lines = [], seen = new Set();
+    let clipped = false;
+    const trace = {
+      note(stage, value) {
+        const line = `${stage}: ${value}`;
+        if (seen.has(line)) return;
+        if (lines.length >= 68) { clipped = true; return; }
+        seen.add(line);
+        lines.push(line);
+      },
+      candidate(kind, token, element, rect) {
+        // Only fixed dictionary terms can leave this inspection.
+        if (!AD_LABELS.has(token) && !AD_ACTIONS.has(token)) return;
+        this.note(kind, `${token} • ${adDiagnosticTag(element)} • ${adDiagnosticRect(rect)}`);
+      },
+    };
+    const local = localSponsoredLabel(reel, trace);
+    const side = local ? null : ownAdEvidence(reel, sidePaneAdLabel(reel, trace), trace);
+    const match = local || side;
+    const method = match && (reel.video ? match.method : "Static badge + CTA");
+    header.push("Result: " + (method ? `Confirmed by ${method}` :
+      "No confirmed badge in the bounded probe."));
+    const output = [...header, "", ...lines].join("\n");
+    const footer = "\nAdditional repeated or out-of-limit details omitted.";
+    if (output.length > 6200) {
+      const end = output.lastIndexOf("\n", 6200);
+      return output.slice(0, end > 0 ? end : 6200) + footer;
+    }
+    return clipped ? output + footer : output;
+  }
+
+  function buildAdDiagnosticCopy() {
+    const group = element("div", "ad-diagnostic-copy");
+    const button = element("button", "button", "Copy ad diagnostics");
+    button.type = "button";
+    const hint = element("p", "empty", "Copies a read-only snapshot of the visible ad evidence. Nothing is sent.");
+    const status = element("p", "ad-diagnostic-feedback");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    const output = element("textarea", "ad-diagnostic-report");
+    output.readOnly = true;
+    output.hidden = true;
+    output.rows = 7;
+    output.spellcheck = false;
+    output.setAttribute("aria-label", "Ad diagnostics report");
+    let pending = false;
+    button.addEventListener("click", async event => {
+      if (!event.isTrusted || pending) return;
+      pending = true;
+      output.hidden = true;
+      output.value = "";
+      setText(status, "");
+      try {
+        const report = collectAdDiagnostics();
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+          await navigator.clipboard.writeText(report);
+          setText(status, "Ad diagnostics copied. Paste the report where you want to share it.");
+        } catch {
+          output.value = report;
+          output.hidden = false;
+          setText(status, "Clipboard unavailable. The report below is selected so you can copy it manually.");
+          output.focus();
+          output.select();
+        }
+      } catch {
+        setText(status, "Couldn't inspect the current Reel. Keep it visible and try again.");
+      } finally {
+        pending = false;
+      }
+    });
+    group.append(hint, button, status, output);
+    return group;
   }
 
   function clickExactNextButton(reel) {
@@ -2474,6 +2768,12 @@
       .diagnostic-row { display: grid; grid-template-columns: 86px minmax(0,1fr); gap: 8px; padding: 5px 0; }
       .diagnostic-key { color: var(--muted); }
       .diagnostic-value { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+      .ad-diagnostic-copy { margin-top: 12px; }
+      .ad-diagnostic-copy .button { margin-top: 6px; }
+      .ad-diagnostic-feedback { margin: 5px 0; color: var(--muted); font-size: 11px; }
+      .ad-diagnostic-feedback:empty { margin: 0; }
+      .ad-diagnostic-report { width: 100%; margin-top: 4px; padding: 6px; border: 1px solid #444b56;
+        border-radius: 5px; background: #111316; color: #e6e8ec; font: 12px/1.45 monospace; resize: vertical; }
       .queue-actions { display: flex; gap: 8px; margin-top: 12px; }
       .queue-actions .button { flex: 1; }
       .activity-list { margin: 0; padding: 0; list-style: none; }
@@ -2669,6 +2969,7 @@
       diagnostics.append(row);
       ui.diagnosticValues.set(key, value);
     }
+    diagnostics.append(buildAdDiagnosticCopy());
     const refresh = makeButton("Refresh queue", "refresh");
     refresh.addEventListener("click", () => {
       const before = queueCodes.length;
