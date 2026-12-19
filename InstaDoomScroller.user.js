@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.8
+// @version      12.0.9
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.8";
+  const VERSION = "12.0.9";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -1369,6 +1369,91 @@
     return null;
   }
 
+  function compactStaticAdLabel(reel, trace = null) {
+    const image = reel?.anchor, frame = reel?.visibility?.rect;
+    if (reel?.kind !== "static-ad" || !image || !frame || document.hidden ||
+        reel.visibility.ratio < 0.66 || frame.width > 620 || frame.height < 270) return null;
+    const inset = Math.min(20, frame.width * 0.06);
+    const inLowerLeft = r => r.left >= frame.left - inset && r.right <= frame.right + inset &&
+      r.left < frame.left + frame.width * 0.48 && r.top >= frame.top + frame.height * 0.52 &&
+      r.bottom <= frame.bottom + 22;
+    const inspected = new Set(), clips = new Map();
+    for (let scope = image.parentElement, depth = 1; scope && depth <= 12; depth++, scope = scope.parentElement) {
+      if (scope.matches(SIDE_PANE_BOUNDARY) || scope.querySelector("video")) break;
+      // Do not widen to a feed containing a neighboring creative, even when
+      // its image is currently clipped but its controls are still mounted.
+      const otherMedia = [...scope.querySelectorAll("img, canvas")].some(other => {
+        if (other === image) return false;
+        const r = other.getBoundingClientRect();
+        return r.height >= 240 && r.width >= 135;
+      });
+      if (otherMedia) break;
+
+      const confirmed = [];
+      for (const label of scope.querySelectorAll('span[dir="auto"]')) {
+        inspected.add(label);
+        if (inspected.size > 200) return null;
+        const value = labelText(label.textContent);
+        if (label.children.length || label.childNodes.length !== 1 || !AD_LABELS.has(value) ||
+            label.closest(AD_EXCLUDED_REGION)) continue;
+        const row = label.parentElement, wrapper = row?.parentElement, pane = wrapper?.parentElement;
+        if (!row?.matches("div:not([role])") || row.children.length !== 1 ||
+            !wrapper?.matches("div:not([role])") || wrapper.children.length !== 1 ||
+            labelText(wrapper.textContent) !== value || !pane || !scope.contains(pane) ||
+            pane.lastElementChild !== wrapper || pane.children.length < 2 || pane.children.length > 9 ||
+            pane.contains(image) || pane.querySelector("video") || pane.querySelectorAll("*").length > 160) continue;
+        const enclosingControl = label.closest(AD_CONTROL_SELECTOR);
+        if (enclosingControl && (pane.contains(enclosingControl) ||
+            !scope.contains(enclosingControl) || enclosingControl.contains(image) ||
+            !enclosingControl.matches('div[role="button"]'))) continue;
+        let mediaBranch = image, overlayBranch = pane;
+        while (mediaBranch.parentElement && mediaBranch.parentElement !== scope) mediaBranch = mediaBranch.parentElement;
+        while (overlayBranch.parentElement && overlayBranch.parentElement !== scope) overlayBranch = overlayBranch.parentElement;
+        if (mediaBranch === overlayBranch || mediaBranch.parentElement !== scope || overlayBranch.parentElement !== scope) continue;
+        const article = pane.closest('article, [role="article"]');
+        if (article && !article.contains(image)) continue;
+        const badge = screenAdText(label.firstChild, trace, "Compact image badge", value);
+        if (!badge || !inLowerLeft(badge.rect)) continue;
+        const buttons = [];
+        for (const link of pane.querySelectorAll('a[href]')) {
+          const presentation = link.closest('[role="presentation"]');
+          if (link.origin === location.origin || link.protocol !== "https:" ||
+              link.getAttribute("aria-disabled") === "true" || !visibleAdText(link, pane) ||
+              (presentation && pane.contains(presentation))) continue;
+          const name = labelText(link.textContent);
+          if (!AD_ACTIONS.has(name)) continue;
+          const box = rectVisibility(link, clips);
+          if (!box || box.ratio < 0.56 || box.rect.width < 45 || box.rect.height < 22) continue;
+          const walker = document.createTreeWalker(link, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            if (labelText(node.nodeValue) !== name) continue;
+            const glyph = screenAdText(node, trace, "Compact image CTA", name);
+            if (!glyph || !inLowerLeft(glyph.rect)) continue;
+            const gap = badge.rect.top - glyph.rect.bottom;
+            if (gap >= 10 && gap <= Math.min(310, frame.height * 0.44) &&
+                Math.abs(badge.rect.left - glyph.rect.left) <= Math.min(90, frame.width * 0.24)) {
+              buttons.push(link);
+              break;
+            }
+          }
+        }
+        if (buttons.length !== 1) continue;
+        confirmed.push({ text: value, pane, badge: label, action: buttons[0], method: "Compact image badge + CTA" });
+      }
+      if (confirmed.length > 1) {
+        trace?.note("Compact image", "Multiple plausible overlays for the active image");
+        return null;
+      }
+      if (confirmed.length === 1) {
+        trace?.note("Compact image", "Independent disclosure and CTA share the active image card");
+        return confirmed[0];
+      }
+    }
+    trace?.note("Compact image", "No independent disclosure and real CTA shared the active image card");
+    return null;
+  }
+
   function ownAdEvidence(reel, result, trace = null) {
     if (!result) return null;
     const anchor = reelAnchor(reel), identity = `${reel.id}|${reel.src}`;
@@ -1394,8 +1479,9 @@
     }
     // Portals can stay mounted after the feed moves. A disclosure that proved
     // one item can never be reused to skip a different visual item.
-    const result = ownAdEvidence(reel, sidePaneAdLabel(reel));
-    if (result && reel.kind === "static-ad") result.method = "Static badge + CTA";
+    const compact = compactStaticAdLabel(reel);
+    const result = ownAdEvidence(reel, compact || sidePaneAdLabel(reel));
+    if (result && !compact && reel.kind === "static-ad") result.method = "Static badge + CTA";
     adProbe = { method: result?.method || "None", video: anchor, identity, until: now + 240, result };
     return result;
   }
@@ -1509,9 +1595,10 @@
       },
     };
     const local = localSponsoredLabel(reel, trace) || compactSponsoredLabel(reel, trace);
-    const side = local ? null : ownAdEvidence(reel, sidePaneAdLabel(reel, trace), trace);
+    const compact = local ? null : compactStaticAdLabel(reel, trace);
+    const side = local ? null : ownAdEvidence(reel, compact || sidePaneAdLabel(reel, trace), trace);
     const match = local || side;
-    const method = match && (reel.video ? match.method : "Static badge + CTA");
+    const method = match && (reel.video || compact ? match.method : "Static badge + CTA");
     header.push("Result: " + (method ? `Confirmed by ${method}` :
       "No confirmed badge in the bounded probe."));
     const output = [...header, "", ...lines].join("\n");
