@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.10
+// @version      12.0.11
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.10";
+  const VERSION = "12.0.11";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -70,6 +70,7 @@
     nextOnEnd: true,
     skipLong: true,
     skipAds: true,
+    adBadgeOnly: false,
     maxSeconds: 30,
     skipAfterSeconds: 2,
     watchedAfterSeconds: 3,
@@ -237,6 +238,7 @@
       nextOnEnd: Boolean(value.nextOnEnd),
       skipLong: Boolean(value.skipLong),
       skipAds: value.skipAds !== false,
+      adBadgeOnly: value.adBadgeOnly === true,
       maxSeconds: numberInRange(value.maxSeconds, DEFAULT_CFG.maxSeconds, 1, 3600),
       skipAfterSeconds: numberInRange(
         value.skipAfterSeconds,
@@ -636,7 +638,7 @@
       }
       const reel = { anchor, video: null, kind: "static-ad", id: `static-ad:${binding.generation}`,
         src: "", code: null, codeSource: "static", duration: null, visibility };
-      const evidence = linkedSideEvidence(reel);
+      const evidence = cfg.adBadgeOnly ? dangerousAdLabel(reel) : linkedSideEvidence(reel);
       if (!evidence) continue;
       if (finalist) return null;
       finalist = { ...reel, evidence };
@@ -1438,22 +1440,29 @@
               link.getAttribute("aria-disabled") === "true" || !visibleAdText(link, pane) ||
               (presentation && pane.contains(presentation))) continue;
           const name = labelText(link.textContent);
-          if (!AD_ACTIONS.has(name)) continue;
+          const exact = AD_ACTIONS.has(name);
+          // A Meta ad redirect can put the visible CTA and auxiliary text
+          // in the same anchor. Only this known endpoint can use an exact
+          // visible descendant label instead of the full anchor text.
+          const metaAdRedirect = link.origin === "https://www.facebook.com" &&
+            /^\/ads\/ig_redirect\/?$/.test(link.pathname) && !link.username && !link.password;
+          if (!exact && !metaAdRedirect) continue;
           const box = rectVisibility(link, clips);
           if (!box || box.ratio < 0.56 || box.rect.width < 45 || box.rect.height < 22) continue;
           const walker = document.createTreeWalker(link, NodeFilter.SHOW_TEXT);
-          let node;
+          let node, matches = 0;
           while ((node = walker.nextNode())) {
-            if (labelText(node.nodeValue) !== name) continue;
-            const glyph = screenAdText(node, trace, "Compact image CTA", name);
+            const word = labelText(node.nodeValue);
+            if (exact ? word !== name : !AD_ACTIONS.has(word)) continue;
+            const glyph = screenAdText(node, trace, "Compact image CTA", word);
             if (!glyph || !inLowerLeft(glyph.rect)) continue;
             const gap = badge.rect.top - glyph.rect.bottom;
             if (gap >= 10 && gap <= Math.min(310, frame.height * 0.44) &&
                 Math.abs(badge.rect.left - glyph.rect.left) <= Math.min(90, frame.width * 0.24)) {
-              buttons.push(link);
-              break;
+              if (++matches > 1) break;
             }
           }
+          if (matches === 1) buttons.push(link);
         }
         if (buttons.length !== 1) continue;
         confirmed.push({ text: value, pane, badge: label, action: buttons[0], method: "Compact image badge + CTA" });
@@ -1469,6 +1478,51 @@
     }
     trace?.note("Compact image", "No independent disclosure and real CTA shared the active image card");
     return null;
+  }
+
+  function dangerousAdLabel(reel, trace = null) {
+    const anchor = reelAnchor(reel), frame = reel?.visibility?.rect;
+    if (!anchor || !frame || !isReelsPage() || document.hidden ||
+        reel.visibility.ratio < 0.60 || frame.height < 270) return null;
+    const fits = (glyph, rect) => glyph.rect.top >= rect.top + rect.height * 0.42 &&
+      glyph.rect.bottom <= rect.bottom + Math.min(60, rect.height * 0.12) &&
+      (sideForText(glyph, rect) ||
+        (glyph.rect.left >= rect.left - 10 && glyph.rect.right <= rect.right + 10));
+    const tree = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const candidates = [];
+    let node;
+    for (let count = 0; count < 18000 && (node = tree.nextNode()); count++) {
+      if (node.nodeValue.length > 12 || labelText(node.nodeValue) !== "ad") continue;
+      const host = node.parentElement;
+      if (!host?.matches("span, small, div") || host.children.length ||
+          host.matches(AD_CONTROL_SELECTOR) || host.closest("a, button")) continue;
+      const article = host.closest('article, [role="article"]');
+      if (article && !article.contains(anchor)) continue;
+      const glyph = screenAdText(node, trace, "Dangerous badge", "ad");
+      if (glyph && fits(glyph, frame)) {
+        candidates.push({ glyph, article });
+        if (candidates.length > 1) return null;
+      }
+    }
+    const match = candidates[0];
+    if (!match) return null;
+    // In the badge-only option there is deliberately no CTA or byline proof,
+    // but do not guess which media owns an ambiguous detached badge.
+    const clips = new Map();
+    for (const other of document.querySelectorAll("main img, main canvas, [role=main] img, [role=main] canvas, video")) {
+      if (other === anchor || (match.article && !match.article.contains(other))) continue;
+      const r = other.getBoundingClientRect();
+      if (r.height < 240 || r.width < 135 || !fits(match.glyph, r)) continue;
+      if ((rectVisibility(other, clips)?.ratio || 0) >= 0.35) {
+        trace?.note("Dangerous badge", "Another visible media card fits the same badge");
+        return null;
+      }
+    }
+    const { host } = match.glyph;
+    const result = ownAdEvidence(reel, { text: "ad", pane: host.parentElement || host,
+      badge: host, action: host, method: "Dangerous: visible Ad only" }, trace);
+    if (!trace) adProbe.method = result?.method || "None";
+    return result;
   }
 
   function ownAdEvidence(reel, result, trace = null) {
@@ -1504,6 +1558,7 @@
   }
 
   function sponsoredLabel(reel) {
+    if (cfg.adBadgeOnly) return dangerousAdLabel(reel);
     if (reel?.kind === "static-ad") return reel.evidence || null;
     const found = localSponsoredLabel(reel) || compactSponsoredLabel(reel);
     if (found) {
@@ -1576,6 +1631,7 @@
     const state = [
       "automation " + (cfg.enabled ? "on" : "off"),
       "sponsored skip " + (cfg.skipAds ? "on" : "off"),
+      "dangerous badge-only mode " + (cfg.adBadgeOnly ? "on" : "off"),
       "timed pause " + (sessionControl.pausedUntil > Date.now() ? "on" : "off"),
       document.hidden ? "background tab" : "visible tab",
       navigation.state === "watching" ? "no transition pending" : "transition pending",
@@ -1611,11 +1667,16 @@
         this.note(kind, `${token} • ${adDiagnosticTag(element)} • ${adDiagnosticRect(rect)}`);
       },
     };
-    const local = localSponsoredLabel(reel, trace) || compactSponsoredLabel(reel, trace);
-    const compact = local ? null : compactStaticAdLabel(reel, trace);
-    const side = local ? null : ownAdEvidence(reel, compact || sidePaneAdLabel(reel, trace), trace);
-    const match = local || side;
-    const method = match && (reel.video || compact ? match.method : "Static badge + CTA");
+    let method;
+    if (cfg.adBadgeOnly) {
+      method = dangerousAdLabel(reel, trace)?.method;
+    } else {
+      const local = localSponsoredLabel(reel, trace) || compactSponsoredLabel(reel, trace);
+      const compact = local ? null : compactStaticAdLabel(reel, trace);
+      const side = local ? null : ownAdEvidence(reel, compact || sidePaneAdLabel(reel, trace), trace);
+      const match = local || side;
+      method = match && (reel.video || compact ? match.method : "Static badge + CTA");
+    }
     header.push("Result: " + (method ? `Confirmed by ${method}` :
       "No confirmed badge in the bounded probe."));
     const output = [...header, "", ...lines].join("\n");
@@ -2752,6 +2813,10 @@
     track.setAttribute("aria-hidden", "true");
     input.addEventListener("change", () => {
       cfg[key] = input.checked;
+      if (key === "adBadgeOnly") {
+        adProbe.until = 0;
+        if (navigation.type === "ad") cancelNavigation("Ad detection mode changed");
+      }
       saveCfg(true);
     });
     row.append(text, input, track);
@@ -3150,8 +3215,12 @@
       tabs.append(button);
       body.append(view);
     }
+    const dangerToggle = makeToggle("Dangerous mode: visible ‘Ad’ only", "adBadgeOnly");
+    const dangerHint = element("p", "empty", "Requires Skip sponsored Reels. An ordinary Reel with an ‘Ad’ label may be skipped.");
+    dangerHint.id = "ir-dangerous-ad-warning";
+    ui.adBadgeOnly.setAttribute("aria-describedby", dangerHint.id);
     ui.views.get("controls").append(
-      makeSection("Playback", makeToggle("Next when finished", "nextOnEnd"), makeToggle("Skip long Reels", "skipLong"), makeToggle("Skip sponsored Reels", "skipAds"),
+      makeSection("Playback", makeToggle("Next when finished", "nextOnEnd"), makeToggle("Skip long Reels", "skipLong"), makeToggle("Skip sponsored Reels", "skipAds"), dangerToggle, dangerHint,
         makeFieldGrid(makeNumber("Maximum length (s)", "maxSeconds", 1, 1, 3600),
           makeNumber("Skip after (s)", "skipAfterSeconds", 0, 0.5, 300))),
       makeSection("Navigation", makeModeControl(),
@@ -3322,9 +3391,10 @@
     ui.pauseSelect.disabled = timedPause;
     const active = deepActiveElement();
     if (active !== ui.pauseSelect) ui.pauseSelect.value = cfg.pauseMinutes;
-    for (const key of ["enabled", "nextOnEnd", "skipLong", "skipAds", "foregroundOnly", "respectPaused", "pauseOnDialogs", "countOnlyPlaying", "feedFallback", "urlReplaceHistory", "debug"]) {
+    for (const key of ["enabled", "nextOnEnd", "skipLong", "skipAds", "adBadgeOnly", "foregroundOnly", "respectPaused", "pauseOnDialogs", "countOnlyPlaying", "feedFallback", "urlReplaceHistory", "debug"]) {
       if (ui[key] && active !== ui[key]) ui[key].checked = Boolean(cfg[key]);
     }
+    ui.adBadgeOnly.disabled = !cfg.skipAds;
     for (const key of ["maxSeconds", "skipAfterSeconds", "watchedAfterSeconds", "cooldownMs", "pollMs", "longSkipExemptAccounts"]) {
       if (ui[key] && active !== ui[key]) ui[key].value = String(cfg[key]);
     }
