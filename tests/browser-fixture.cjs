@@ -431,3 +431,109 @@ test('desktop ads: when scrolling is unavailable, real Navigate to next Reel too
  assert.deepEqual(seen,{clicks:1,cta:0,scroll:0,code:following});assert.equal(docs.length,1);
 });
 
+
+const promoImage='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22496%22 height=%22894%22%3E%3Crect width=%22496%22 height=%22894%22 fill=%22%233c284c%22/%3E%3C/svg%3E';
+function staticAdMarkup(kinds,routeCode,portal=false) {
+ const ordered=[routeCode,...adCodes.filter(k=>k!==routeCode)];
+ const control='<div class="detail-cta" role="button" aria-label="See details"><span>See details</span></div>';
+ const metadata=(ad,showControl=true)=>'<div class="static-meta">'+(showControl?control:'')+
+   '<div class="static-account"><a href="/exampleairline/">exampleairline</a> <span>Follow</span></div>'+
+   '<div class="static-caption">Offer details are in the caption.</div>'+
+   (ad?'<div class="static-badge"><span dir="auto">Ad</span></div>':'')+'</div>';
+ const cards=kinds.map((kind,index)=>{
+  const photo='<img class="static-img" src="'+promoImage+'" aria-label="Creative preview">';
+  const video='<video preload="none"></video>';
+  const content=kind.startsWith('image')?photo:kind==='unready-ad'?photo+video:video;
+  const details=(kind.endsWith('-ad')||kind==='image-organic')&&!(portal&&index===0)?metadata(kind.endsWith('-ad'),kind!=='image-badge-only-ad'):'';
+  return '<div class="static-card" data-code="'+ordered[index]+'" data-media="'+kind+'">'+
+    '<div class="static-stage"><a class="static-media" href="/reel/'+ordered[index]+'/">'+content+'</a></div>'+details+'</div>';
+ }).join('');
+ const instrumentation=String.raw`window.nativeClicks=0;window.adCtaClicks=0;window.scrollCalls=[];window.media=new Map();
+ const deck=document.querySelector('#deck');
+ const scrollBy=deck.scrollBy.bind(deck);
+ deck.scrollBy=(...args)=>{window.scrollCalls.push(deck.scrollTop);return scrollBy(...args)};
+ for(const btn of document.querySelectorAll('.detail-cta'))btn.addEventListener('click',()=>window.adCtaClicks++);
+ for(const v of document.querySelectorAll('video')){
+  const host=v.closest('.static-card'),pending=host.dataset.media==='unready-ad',stale=host.dataset.media==='stale-ended';
+  const m={ended:stale,paused:pending||stale,duration:pending?NaN:18,currentTime:pending?0:stale?18:5,readyState:pending?1:4,currentSrc:pending?'':'https://media.invalid/'+host.dataset.code+'.mp4',seeking:false};
+  media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}});
+ }
+ window.endReel=(index=0)=>{const v=document.querySelectorAll('video')[index],m=media.get(v);Object.assign(m,{ended:true,paused:true,currentTime:m.duration});v.dispatchEvent(new Event('ended'))};
+ `;
+ return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{margin:0;overflow:hidden;background:#141417;color:#fff;font:14px/1.35 Arial,sans-serif}main,#deck,.static-card{width:1250px;height:908px}#deck{overflow-y:auto;scroll-snap-type:y mandatory}.static-card{scroll-snap-align:start;position:relative}.static-stage{position:absolute;left:386px;top:7px;width:496px;height:894px}.static-media{display:block;width:100%;height:100%;position:relative}.static-img,video{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.static-media video:only-child{background:#242532}.static-card[data-media="image-letterboxed-ad"] .static-img{top:122px;bottom:auto;height:624px;object-fit:fill}.static-meta{position:absolute;left:80px;bottom:25px;width:285px;height:228px}.detail-cta{position:absolute;top:23px;left:0;padding:8px 18px;background:#224584;border-radius:4px;cursor:pointer}.static-account{position:absolute;top:104px;left:0}.static-account a{color:white}.static-caption{position:absolute;top:146px;left:0}.static-badge{display:block;position:absolute;top:194px;left:0;width:100%;font-size:12px}#static-portal{position:fixed;inset:0;pointer-events:none}#static-portal .static-meta{pointer-events:auto}</style><main><div id="deck">'+cards+'</div></main>'+(portal?'<div id="static-portal">'+metadata(true)+'</div>':'')+'<script>'+instrumentation+'</script>';
+}
+function runStaticAd(t,kinds,settings={},portal=false) {
+ return run(t,{fixture:code=>staticAdMarkup(kinds,code,portal),settings:{skipLong:false,nextOnEnd:false,nextMode:'scroll',...settings},viewport:{width:1563,height:908}});
+}
+async function assertDecodedImage(page,index=0) {
+ await page.waitForFunction(i=>{
+  const image=document.querySelectorAll('.static-card')[i].querySelector('img');
+  return image?.complete&&image.naturalWidth===496&&image.naturalHeight===894;
+ },index,{timeout:3500});
+}
+async function assertStaticAdOutcome(page,docs,scrolls,skipped,ended=0) {
+ await assertOneLoadAndNoButton(page,docs);
+ const observed=await page.evaluate(()=>{
+  const s=JSON.parse(localStorage.getItem('igReelsAutoNext.v8.stats')||'{}');
+  return {cta:window.adCtaClicks,scrolls:window.scrollCalls.map(x=>Math.round(x/908)),skipped:s.skippedAds||0,ended:s.autoNextEnd||0};
+ });
+ assert.deepEqual(observed,{cta:0,scrolls,skipped,ended},'each sponsored creative is skipped once using only the feed');
+}
+test('static ads: organic video → decoded labeled image → organic video, no ready-video timeout',async t=>{
+ const {page,docs}=await runStaticAd(t,['video-organic','image-ad','video-organic'],{nextOnEnd:true,nextMode:'auto'});
+ await assertDecodedImage(page,1);await finishReel(page,0);
+ await waitForDesktopCard(page,2,6000);await assertDesktopCardStable(page,2,1000);
+ await assertStaticAdOutcome(page,docs,[0,1],1,1);
+});
+test('static ads: an initially visible decoded image with exact Ad and See details advances once',async t=>{
+ const {page,docs}=await runStaticAd(t,['image-ad','video-organic']);
+ await assertDecodedImage(page);await waitForDesktopCard(page,1);await assertDesktopCardStable(page,1,950);
+ await assertStaticAdOutcome(page,docs,[0],1);
+});
+test('static ads: a detached fixed Ad pane below a letterboxed image skips once, without reusing stale metadata',async t=>{
+ const {page,docs}=await runStaticAd(t,['image-letterboxed-ad','video-organic','video-organic'],{},true);
+ await assertDecodedImage(page);
+ const distances=await page.evaluate(()=>({image:document.querySelector('.static-img').getBoundingClientRect().height,frame:document.querySelector('.static-stage').getBoundingClientRect().height}));
+ assert.deepEqual(distances,{image:624,frame:894});
+ await waitForDesktopCard(page,1);await assertDesktopCardStable(page,1,1050);
+ await assertStaticAdOutcome(page,docs,[0],1);
+});
+test('static ads: an unready paused HTMLVideo with an overlapping image and See details badge is recognized',async t=>{
+ const {page,docs}=await runStaticAd(t,['unready-ad','video-organic']);
+ await assertDecodedImage(page);await waitForDesktopCard(page,1);await assertDesktopCardStable(page,1,950);
+ await assertStaticAdOutcome(page,docs,[0],1);
+});
+test('static ads: a decoded organic photo with See details is not an ad',async t=>{
+ const {page,docs}=await runStaticAd(t,['image-organic','video-organic']);
+ await assertDecodedImage(page);await assertDesktopCardStable(page,0,1200);
+ await assertStaticAdOutcome(page,docs,[],0);
+});
+test('static ads: a separate below-the-fold static ad does not move the current organic image',async t=>{
+ const {page,docs}=await runStaticAd(t,['image-organic','image-ad','video-organic']);
+ await assertDecodedImage(page);await assertDesktopCardStable(page,0,1200);
+ await assertStaticAdOutcome(page,docs,[],0);
+});
+test('static ads: disabling the ad rule or all automation leaves an initial image ad intact',async t=>{
+ const specific=await runStaticAd(t,['image-ad','video-organic'],{skipAds:false});
+ const master=await runStaticAd(t,['image-ad','video-organic'],{enabled:false});
+ for(const {page,docs} of [specific,master]){
+  await page.bringToFront();await assertDecodedImage(page);await assertDesktopCardStable(page,0,900);
+  await assertStaticAdOutcome(page,docs,[],0);
+ }
+});
+
+test('static ads: after a still image, a newly visible organic stale ended flag cannot cause a second skip',async t=>{
+ const {page,docs}=await runStaticAd(t,['video-organic','image-ad','stale-ended','video-organic'],{nextOnEnd:true,nextMode:'auto'});
+ await assertDecodedImage(page,1);await finishReel(page,0);
+ await waitForDesktopCard(page,2,6200);await assertDesktopCardStable(page,2,3600);
+ await assertStaticAdOutcome(page,docs,[0,1],1,1);
+ await startPlayingReplay(page,1);await finishReel(page,1);
+ await waitForDesktopCard(page,3,4800);await assertDesktopCardStable(page,3,950);
+ await assertStaticAdOutcome(page,docs,[0,1,2],1,2);
+});
+test('static ads: an otherwise ordinary image and lone Ad text do not qualify without a corroborating CTA',async t=>{
+ const {page,docs}=await runStaticAd(t,['image-badge-only-ad','video-organic']);
+ await assertDecodedImage(page);await assertDesktopCardStable(page,0,1200);
+ await assertStaticAdOutcome(page,docs,[],0);
+});
+

@@ -13,7 +13,7 @@
 ## Controls
 
 - **Next when finished** advances when the Reel ends or naturally loops. **Next now** advances manually, even with automation paused.
-- **Skip sponsored Reels** is on by default and skips clearly labeled Reel ads independently of the duration limit or end-of-video setting. It moves past ads in the current feed without loading another page or clicking a call-to-action. Turn it off in **Controls** if you want to keep ads in the feed. If an ad stays visible, **Diagnostics → Ad detection** shows whether its badge was recognized. A Reel opened directly may not show the same ad label as its in-feed placement.
+- **Skip sponsored Reels** is on by default and skips clearly labeled Reel ads, including image-only placements, independently of the duration limit or end-of-video setting. It moves past ads in the current feed without loading another page or clicking a call-to-action. Turn it off in **Controls** if you want to keep ads in the feed. If an ad stays visible, **Diagnostics → Ad detection** shows whether its badge was recognized. A Reel opened directly may not show the same ad label as its in-feed placement.
 - **Skip long Reels** skips videos longer than **30 seconds** once playback reaches **2 seconds** by default. Change these thresholds or turn off the rule in **Controls**.
 - **Watch in full** exempts the current Reel from the length limit. **Next when finished** still applies. Use **Never skip long from** to exempt specific accounts from length-based skipping.
 - **Pause automation** temporarily pauses automatic advances for **2, 5, or 15 minutes**. To keep it off until you turn it back on, use the panel’s on/off toggle.

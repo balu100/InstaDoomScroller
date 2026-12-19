@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.3
+// @version      12.0.4
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.3";
+  const VERSION = "12.0.4";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -54,7 +54,7 @@
   const SHORT_AD_LABELS = new Set(["ad", "anuncio", "annuncio", "anúncio", "werbung", "publicité"]);
   const AD_ACTIONS = new Set([
     "learn more", "shop now", "install now", "sign up", "download", "book now", "get offer",
-    "apply now", "contact us", "send message", "subscribe", "more information",
+    "apply now", "contact us", "send message", "subscribe", "more information", "see details", "view details",
     "további információ", "tudj meg többet", "vásárlás", "regisztráció",
     "mehr dazu", "mehr erfahren", "jetzt einkaufen", "en savoir plus", "acheter",
     "más información", "comprar", "scopri di più", "saiba mais", "comprar agora",
@@ -132,6 +132,8 @@
   let runtimeError = null;
   let adProbe = { method: "None", video: null, identity: "", until: 0, result: null };
   const detachedBadgeOwners = new WeakMap();
+  const staticBindings = new WeakMap();
+  let nextStaticGeneration = 1;
   const sessionControl = readJson("sessionStorage", CONTROL_SESSION_KEY, {
     pausedUntil: 0, protectedId: null, lastActionAt: 0, actions: [],
   });
@@ -175,6 +177,7 @@
     startCode: null,
     startHref: null,
     startVideo: null,
+    startAnchor: null,
     startSrc: null,
     targetCode: null,
     candidateId: null,
@@ -566,6 +569,82 @@
     };
   }
 
+  function reelAnchor(reel) {
+    return reel?.video || reel?.anchor || null;
+  }
+
+  function staticFrame(anchor, original, clips) {
+    const source = original.rect;
+    let best = original;
+    for (let node = anchor.parentElement, depth = 0; node && depth < 7; node = node.parentElement, depth++) {
+      if (node.matches('body, html, main, [role="main"], [role="feed"], [role="list"]') ||
+          node.querySelector("video")) break;
+      const v = rectVisibility(node, clips);
+      if (!v || v.ratio < 0.62) continue;
+      const r = v.rect, snap = getComputedStyle(node).scrollSnapAlign;
+      const slide = node.matches('article, [role="article"]') || (snap && snap !== "none");
+      const sameColumn = r.width >= source.width * 0.90 && r.width <= source.width * 1.26 &&
+        Math.abs(r.left + r.width / 2 - (source.left + source.width / 2)) <= source.width * 0.13;
+      const centeredSlide = slide && r.width >= source.width * 0.90 && r.width <= source.width * 1.8 &&
+        r.left <= source.left + 12 && r.right >= source.right - 12;
+      if ((!sameColumn && !centeredSlide) || r.height <= best.rect.height ||
+          r.height > innerHeight * 1.12 || r.top > source.top + 10 || r.bottom < source.bottom - 10) continue;
+      // Use this proven frame's vertical extent, not the letterboxed
+      // bitmap's boundaries or a wider unverified neighboring column.
+      best = { rect: { left: source.left, right: source.right, width: source.width,
+        top: r.top, bottom: r.bottom, height: r.height },
+        visibleArea: Math.min(innerHeight, r.height) * source.width * v.ratio,
+        ratio: v.ratio, centerDistance: original.centerDistance };
+    }
+    return best;
+  }
+
+  function activeStaticAd(videoReel) {
+    if (document.hidden || !isReelsPage()) return null;
+    const clips = new Map();
+    const images = [];
+    for (const anchor of document.querySelectorAll('main img, [role="main"] img, main canvas, [role="main"] canvas')) {
+      // Use only an actually visible, loaded creative, never a skeleton,
+      // background resource guess, avatar, or speculative placeholder card.
+      if ((anchor.tagName === "IMG" && (!anchor.complete || !(anchor.naturalWidth > 0))) ||
+          (anchor.tagName === "CANVAS" && (!(anchor.width > 0) || !(anchor.height > 0))) ||
+          anchor.closest(AD_EXCLUDED_REGION)) continue;
+      const visibility = rectVisibility(anchor, clips);
+      if (!visibility || visibility.ratio < 0.66 || visibility.visibleArea < 32000) continue;
+      const { rect } = visibility;
+      const cx = rect.left + rect.width * 0.5;
+      if (rect.height < 270 || rect.width < 145 || rect.width > rect.height * 1.26 ||
+          cx < innerWidth * 0.23 || cx > innerWidth * 0.77) continue;
+      if (videoReel?.visibility.ratio >= 0.65 &&
+          videoReel.visibility.visibleArea >= visibility.visibleArea * 0.78) continue;
+      images.push({ anchor, visibility: staticFrame(anchor, visibility, clips) });
+    }
+
+    images.sort((a, b) => b.visibility.visibleArea - a.visibility.visibleArea ||
+      a.visibility.centerDistance - b.visibility.centerDistance);
+    let finalist = null;
+    for (const { anchor, visibility } of images.slice(0, 3)) {
+      const currentSource = anchor.tagName === "IMG" ? anchor.currentSrc || anchor.src || "" : "";
+      let binding = staticBindings.get(anchor);
+      if (!binding || binding.currentSource !== currentSource) {
+        binding = { currentSource, generation: nextStaticGeneration++ };
+        staticBindings.set(anchor, binding);
+      }
+      const reel = { anchor, video: null, kind: "static-ad", id: `static-ad:${binding.generation}`,
+        src: "", code: null, codeSource: "static", duration: null, visibility };
+      const evidence = linkedSideEvidence(reel);
+      if (!evidence) continue;
+      if (finalist) return null;
+      finalist = { ...reel, evidence };
+    }
+    return finalist;
+  }
+
+  function getActiveItem() {
+    const reel = getActiveReel();
+    return activeStaticAd(reel) || reel;
+  }
+
   function restoreQueueSession() {
     const saved = readJson("sessionStorage", QUEUE_SESSION_KEY, {});
     if (!saved.savedAt || Date.now() - saved.savedAt > QUEUE_TTL_MS) return;
@@ -863,10 +942,10 @@
   }
 
   function sidePaneAdLabel(reel) {
-    const video = reel?.video;
+    const video = reelAnchor(reel);
     if (!isReelsPage() || !video || !(reel.visibility?.ratio >= 0.64) ||
         !document.body || !document.createTreeWalker || document.hidden) return null;
-    const videoRect = video.getBoundingClientRect();
+    const videoRect = reel.kind === "static-ad" ? reel.visibility.rect : video.getBoundingClientRect();
     if (videoRect.height < 250 || videoRect.width > videoRect.height * 1.28) return null;
     const text = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     const badges = [], actions = [];
@@ -899,40 +978,48 @@
     return qualifyingPanes.values().next().value || null;
   }
 
+  function linkedSideEvidence(reel) {
+    const anchor = reelAnchor(reel);
+    if (!anchor) return null;
+    const now = Date.now(), identity = `${reel.id}|${reel.src}`;
+    if (adProbe.video === anchor && adProbe.identity === identity && adProbe.until > now &&
+        (!adProbe.result || (adProbe.result.pane.isConnected && adProbe.result.badge.isConnected && adProbe.result.action.isConnected))) {
+      adProbe.method = adProbe.result?.method || "None";
+      return adProbe.result;
+    }
+    // Portals can stay mounted after the feed moves. A disclosure that proved
+    // one item can never be reused to skip a different visual item.
+    let result = sidePaneAdLabel(reel);
+    if (result) {
+      const owner = detachedBadgeOwners.get(result.badge);
+      if ((owner && (owner.anchor !== anchor || owner.identity !== identity)) ||
+          (!owner && navigation.state !== "watching" && navigation.startAnchor !== anchor && reel.kind !== "static-ad")) result = null;
+      else if (!owner) detachedBadgeOwners.set(result.badge, { anchor, identity });
+      if (result && reel.kind === "static-ad") result.method = "Static badge + CTA";
+    }
+    adProbe = { method: result?.method || "None", video: anchor, identity, until: now + 240, result };
+    return result;
+  }
+
   function sponsoredLabel(reel) {
+    if (reel?.kind === "static-ad") return reel.evidence || null;
     const found = localSponsoredLabel(reel);
     if (found) {
       adProbe.method = found.method;
       return found;
     }
-    if (!reel?.video) return null;
-    const now = Date.now(), identity = `${reel.id}|${reel.src}`;
-    if (adProbe.video === reel.video && adProbe.identity === identity && adProbe.until > now &&
-        (!adProbe.result || (adProbe.result.pane.isConnected && adProbe.result.badge.isConnected && adProbe.result.action.isConnected))) {
-      adProbe.method = adProbe.result?.method || "None";
-      return adProbe.result;
-    }
-    // A portal can stay mounted after the feed moves. A disclosure that
-    // identified one media card must never be reassigned to the next card just
-    // because it occupies the same screen coordinates.
-    let result = sidePaneAdLabel(reel);
-    if (result) {
-      const owner = detachedBadgeOwners.get(result.badge);
-      if ((owner && (owner.video !== reel.video || owner.identity !== identity)) ||
-          (!owner && navigation.state !== "watching" && navigation.startVideo !== reel.video)) result = null;
-      else if (!owner) detachedBadgeOwners.set(result.badge, { video: reel.video, identity });
-    }
-    adProbe = { method: result?.method || "None", video: reel.video, identity, until: now + 240, result };
-    return result;
+    return linkedSideEvidence(reel);
   }
 
   function clickExactNextButton(reel) {
-    const scope = reel?.video.closest('[role="dialog"], main, [role="main"]') ||
+    const anchor = reelAnchor(reel);
+    if (!anchor) return false;
+    const scope = anchor.closest('[role="dialog"], main, [role="main"]') ||
       document.querySelector('main, [role="main"]') || document.body;
     if (!scope) return false;
     const explicit = /^(?:(?:go|scroll|move|navigate)\s+(?:to\s+)?(?:the\s+)?)?(?:next\s+(?:reel|video)|következő\s+(?:reel|videó))$/i;
     const generic = /^(?:next|down|scroll down|következő|lefelé)$/i;
-    const area = reel.video.getBoundingClientRect();
+    const area = anchor.getBoundingClientRect();
     let localButton = null;
     const adPane = sponsoredLabel(reel)?.pane;
     const buttons = new Set(scope.querySelectorAll('button, [role="button"]'));
@@ -942,24 +1029,25 @@
     }
     for (const el of buttons) {
       if (adPane?.contains(el) || el.disabled || el.closest('[aria-disabled="true"], [aria-hidden="true"], [inert], [role="menu"], nav') ||
-          !elementIsVisible(el) || (el.closest('[role="dialog"]') && !el.closest('[role="dialog"]').contains(reel.video))) continue;
+          !elementIsVisible(el) || (el.closest('[role="dialog"]') && !el.closest('[role="dialog"]').contains(anchor))) continue;
       const card = el.closest('article, [role="article"]');
-      if (card && !card.contains(reel.video)) continue;
+      if (card && !card.contains(anchor)) continue;
       const icon = el.querySelector('svg[aria-label], svg title, img[alt]');
       const labels = [el.getAttribute("aria-label"), el.title, icon?.getAttribute("aria-label"),
         icon?.getAttribute("alt"), icon?.textContent, el.textContent];
       const names = labels.filter(Boolean).map(name => name.trim());
       const region = el.closest('aside, [role="complementary"], [aria-roledescription="carousel"], [role="listbox"]');
-      if (region && !region.contains(reel.video)) continue;
+      if (region && !region.contains(anchor)) continue;
       if (names.some(name => explicit.test(name))) { el.click(); return true; }
-      if (!names.some(name => generic.test(name)) || localButton) continue;
+      // A still creative can contain its own image-carousel "Next" button.
+      if (reel.kind === "static-ad" || !names.some(name => generic.test(name)) || localButton) continue;
       // "Next" is also used by unrelated carousels. Only consider an unqualified
       // arrow in the Reel's own card or immediately beside the active video.
       const r = el.getBoundingClientRect();
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-      if ((card && card.contains(reel.video)) ||
+      if ((card && card.contains(anchor)) ||
           (cx >= area.left - 80 && cx <= area.right + 80 && cy >= area.top && cy <= area.bottom &&
-           (el.parentElement?.contains(reel.video) || el.parentElement?.parentElement?.contains(reel.video)))) localButton = el;
+           (el.parentElement?.contains(anchor) || el.parentElement?.parentElement?.contains(anchor)))) localButton = el;
     }
     if (!localButton) return false;
     localButton.click();
@@ -981,7 +1069,8 @@
   }
 
   function nextScroll(reel) {
-    const video = reel.video;
+    const video = reelAnchor(reel);
+    if (!video) return false;
     const containers = scrollContainers(video);
     const v = video.getBoundingClientRect();
     const cx = v.left + v.width / 2, cy = v.top + v.height / 2;
@@ -997,12 +1086,16 @@
       if (!isWindow && extent >= stepFloor) knownFeed = true;
       if (remaining <= 2 || page <= 0) continue;
       let distance = Infinity;
-      for (const other of container.querySelectorAll("video")) {
+      for (const other of container.querySelectorAll("video, img, canvas")) {
         if (other === video || !other.isConnected) continue;
         const style = getComputedStyle(other);
         if (style.display === "none" || style.visibility === "hidden") continue;
         const r = other.getBoundingClientRect();
         if (!r.width || !r.height || r.right <= cx || r.left >= cx) continue;
+        // A portrait image can occupy the intervening feed card. Aim at it
+        // before any further video, without deciding that an image is an ad.
+        if (other.tagName !== "VIDEO" && (r.height < 270 || r.width < 145 || r.width > r.height * 1.26 ||
+            other.closest(AD_EXCLUDED_REGION))) continue;
         const dy = r.top + r.height / 2 - cy;
         if (dy > Math.max(12, Math.min(v.height, r.height) * 0.4) &&
             dy <= page * 1.5 && remaining >= dy * 0.8) distance = Math.min(distance, dy);
@@ -1112,7 +1205,7 @@
 
   function failNavigation(message) {
     navigation.failure = message;
-    if (navigation.replayChain && differentCard(currentReel)) {
+    if (navigation.replayChain && currentReel?.video && differentCard(currentReel)) {
       freshArrival = newVisitSample(currentReel, nearTail(currentReel));
       clearCompletionFlags(currentReel);
     }
@@ -1142,6 +1235,7 @@
       navigation.startId = reel.id;
       navigation.startCode = reel.code;
       navigation.startVideo = reel.video;
+      navigation.startAnchor = reelAnchor(reel);
       navigation.startSrc = reel.src;
       navigation.methods = navigationMethodsForMode(cfg.nextMode).filter(method => method === "scroll" || method === "button");
       navigation.index = 0;
@@ -1152,7 +1246,8 @@
       runNextNavigationAttempt();
       return;
     }
-    if (chain) {
+    const fromStatic = navigation.startAnchor && !navigation.startVideo;
+    if ((chain || fromStatic) && reel.video) {
       freshArrival = newVisitSample(reel, nearTail(reel));
       clearCompletionFlags(reel);
     }
@@ -1176,7 +1271,7 @@
   }
 
   function runNextNavigationAttempt() {
-    const reel = getActiveReel();
+    const reel = getActiveItem();
     if (!reel) { failNavigation("No active Reel"); return; }
     while (navigation.index < navigation.methods.length) {
       const method = navigation.methods[navigation.index++];
@@ -1203,6 +1298,8 @@
 
   function differentCard(reel) {
     if (!reel) return false;
+    if (navigation.startAnchor && reelAnchor(reel) !== navigation.startAnchor) return true;
+    if (reel.kind === "static-ad" && reel.id !== navigation.startId) return true;
     // A changed visible media node/URI can precede playback readiness or the route update.
     return Boolean((navigation.startVideo && navigation.startVideo !== reel.video) ||
       // A recycled video can have acquired its first source mid-transition.
@@ -1215,14 +1312,17 @@
   function navigationChanged(reel) {
     if (!reel) return false;
     if (navigation.targetCode && reel.code !== navigation.targetCode) return false;
+    if (reel.kind === "static-ad") return Boolean(!navigation.targetCode &&
+      (reel.anchor !== navigation.startAnchor || reel.id !== navigation.startId) && sponsoredLabel(reel));
     // A labeled adjacent placement can be accepted before its media buffers.
     // Badge text alone is never a new identity, and a still-arriving organic
     // post keeps the ordinary ready-state guard.
-    const distinctVideo = navigation.startVideo && navigation.startVideo !== reel.video;
+    const distinctVideo = navigation.startAnchor && navigation.startAnchor !== reelAnchor(reel);
     const distinctSource = navigation.startSrc && reel.src && navigation.startSrc !== reel.src;
     const distinctLink = navigation.startCode && reel.code && reel.codeSource === "link" && navigation.startCode !== reel.code;
     if (!navigation.targetCode && cfg.skipAds && (distinctVideo || distinctSource || distinctLink) && sponsoredLabel(reel)) return true;
     if (reel.video.readyState < 2) return false;
+    if (navigation.startAnchor && !navigation.startVideo && distinctVideo) return true;
     if (navigation.type === "ad" && !navigation.startSrc && !navigation.startCode &&
         navigation.startVideo === reel.video && reel.src && reel.codeSource === "link" && !sponsoredLabel(reel)) return true;
     if (navigation.startCode && reel.code && navigation.startCode !== reel.code && reel.codeSource === "link") return true;
@@ -1242,7 +1342,7 @@
       return true;
     }
     if (navigationChanged(reel)) {
-      const identity = `${videoIdForElement(reel.video)}|${reel.code || reel.id}|${reel.src}`;
+      const identity = `${videoIdForElement(reelAnchor(reel))}|${reel.code || reel.id}|${reel.src}`;
       if (navigation.candidateId !== identity) {
         navigation.candidateId = identity;
         navigation.candidateSince = Date.now();
@@ -1296,8 +1396,8 @@
 
     const now = Date.now();
     if (!manual && (now < retryAfterAt || manualGesture?.until > now || touchStart?.until > now)) return false;
-    const reel = getActiveReel();
-    if (!reel || (expectedReel && (reel.video !== expectedReel.video ||
+    const reel = getActiveItem();
+    if (!reel || (expectedReel && (reelAnchor(reel) !== reelAnchor(expectedReel) ||
         reel.id !== expectedReel.id || reel.src !== expectedReel.src))) return false;
     if (!manual) {
       // If an end event wins the race against polling, still treat known paid
@@ -1335,7 +1435,7 @@
     navigation.state = "advancing";
     // Ads can be injected without a permalink; even when there is one, the
     // rendered URL queue does not prove which Reel immediately follows the ad.
-    const inPageOnly = continuingReplay || type === "ad";
+    const inPageOnly = continuingReplay || type === "ad" || reel.kind === "static-ad";
     navigation.methods = navigationMethodsForMode(cfg.nextMode)
       .filter(method => !inPageOnly || method === "scroll" || method === "button");
     navigation.index = 0;
@@ -1346,6 +1446,7 @@
     navigation.startCode = type === "ad" && reel.codeSource !== "link" ? null : reel?.code || currentReelCode();
     navigation.startHref = location.href;
     navigation.startVideo = reel?.video || null;
+    navigation.startAnchor = reelAnchor(reel);
     navigation.startSrc = reel?.src || null;
     navigation.targetCode = null;
     navigation.candidateId = null;
@@ -1370,8 +1471,9 @@
     if (sessionControl.pausedUntil > Date.now()) return "Automation paused";
     if (touchStart?.until > Date.now() || manualGesture?.until > Date.now()) return "Manual scrolling";
     if (!reel) return "Waiting for video";
-    const playback = videoPlayback.get(reel.video);
-    if (type === "ad") {
+    const anchor = reelAnchor(reel);
+    const playback = reel.video && videoPlayback.get(reel.video);
+    if (type === "ad" || reel.kind === "static-ad") {
       if (playback?.interactionUntil > Date.now() || playback?.userSeekUntil > Date.now()) return "Interacting with Reel";
     } else {
       if (reel.video.seeking || playback?.userSeekUntil > Date.now()) return "Seeking";
@@ -1384,7 +1486,7 @@
     if (active && isEditableTarget(active)) return ui.shadow?.contains(active) ? "Editing settings" : "Typing";
 
     const blockingDialog = [...document.querySelectorAll('[role="dialog"]')]
-      .find(dialog => !ui.root?.contains(dialog) && !dialog.contains(reel?.video) && elementIsVisible(dialog));
+      .find(dialog => !ui.root?.contains(dialog) && !dialog.contains(anchor) && elementIsVisible(dialog));
     return blockingDialog ? "Dialog open" : null;
   }
 
@@ -1477,7 +1579,7 @@
     if (!event.isTrusted || !isReelsPage() || !cfg.enabled || document.hidden || !currentReel) return false;
     const path = event.composedPath();
     const dialog = path[0]?.closest?.('[role="dialog"]');
-    return !path.includes(ui.root) && !isEditableTarget(path[0]) && (!dialog || dialog.contains(currentReel.video));
+    return !path.includes(ui.root) && !isEditableTarget(path[0]) && (!dialog || dialog.contains(reelAnchor(currentReel)));
   }
 
   function recordManualNavigation(event, up, from = currentReel?.id) {
@@ -1518,7 +1620,7 @@
       const icon = button?.querySelector("svg[aria-label], svg title");
       if (!button || sponsoredLabel(currentReel)?.pane.contains(button)) return;
       const originatedInReels = button.closest('[role="toolbar"][aria-label="Reels navigation controls" i]') ||
-        button.closest('main, [role="main"], [role="dialog"]')?.contains(currentReel?.video);
+        button.closest('main, [role="main"], [role="dialog"]')?.contains(reelAnchor(currentReel));
       if (!originatedInReels) return;
       const labels = [button.getAttribute("aria-label"), button.title, icon?.getAttribute("aria-label"), icon?.textContent];
       if (labels.some(label => /^(?:(?:navigate\s+to\s+)?previous\s+(?:reel|video)|előző\s+(?:reel|videó))$/i.test(label?.trim() || ""))) {
@@ -1702,7 +1804,7 @@
   }
 
   function updateViewingStats(reel, delta) {
-    if (!reel || document.hidden || reel.video.readyState < 2) {
+    if (!reel?.video || document.hidden || reel.video.readyState < 2) {
       activeTracker.wasCounting = false;
       return;
     }
@@ -1770,7 +1872,7 @@
       freshArrival = null;
       manualGesture = null;
       activeTracker.wasCounting = false;
-      currentReel = cfg.panelOpen || navigation.state !== "watching" ? getActiveReel() : null;
+      currentReel = cfg.panelOpen || navigation.state !== "watching" ? getActiveItem() : null;
       if (navigation.state !== "watching") updateNavigation(currentReel);
       pillMiddleText = `max ${cfg.maxSeconds}s`;
       statusText = "off";
@@ -1778,7 +1880,7 @@
       return;
     }
 
-    const reel = getActiveReel();
+    const reel = getActiveItem();
     currentReel = reel;
     if (document.hidden && cfg.foregroundOnly) {
       activeTracker.wasCounting = false;
@@ -1787,8 +1889,22 @@
       updateUI();
       return;
     }
+    if (reel?.kind === "static-ad") {
+      // This is a visible card, not a video and not a replay destination.
+      activeTracker.wasCounting = false;
+      replayVisit = null;
+      freshArrival = null;
+      resetEndProbe();
+      pillMiddleText = "sponsored image";
+      if (!updateNavigation(reel)) {
+        statusText = automationBlockReason(reel, "ad") || "Sponsored image";
+        if (cfg.skipAds) requestAdvance("sponsored image", "ad", false, reel);
+      }
+      updateUI();
+      return;
+    }
     observeManualReturn(reel);
-    if (reel?.video.readyState >= 2 && reel.visibility.ratio >= 0.5) rememberEncounter(reel);
+    if (reel?.video?.readyState >= 2 && reel.visibility.ratio >= 0.5) rememberEncounter(reel);
     updateViewingStats(reel, delta);
     saveStats(false);
     refreshQueueIfStale();
@@ -2104,6 +2220,10 @@
     if (document.hidden && cfg.foregroundOnly) return { kind: "paused", label: "Background tab" };
     if (sessionControl.pausedUntil > Date.now()) return { kind: "paused", label: "Automation paused" };
     if (!reel) return { kind: "busy", label: "Waiting for video" };
+    if (reel.kind === "static-ad") {
+      const blocked = automationBlockReason(reel, "ad");
+      return blocked ? { kind: "paused", label: blocked } : { kind: "playing", label: "Sponsored image" };
+    }
     const blocked = automationBlockReason(reel);
     if (blocked === "Watching in full" || blocked === "Replaying this Reel") return { kind: "protected", label: blocked };
     if (blocked) return { kind: "paused", label: blocked };
@@ -2490,7 +2610,7 @@
     const state = viewState();
     const timedPause = sessionControl.pausedUntil > Date.now();
     const pauseLeft = fmtTime(Math.max(0, sessionControl.pausedUntil - Date.now()));
-    const progressText = reel ? Math.floor(reel.video.currentTime) + "/" + (Number.isFinite(reel.video.duration) ? Math.ceil(reel.video.duration) : "?") + "s" : "--";
+    const progressText = reel?.video ? Math.floor(reel.video.currentTime) + "/" + (Number.isFinite(reel.video.duration) ? Math.ceil(reel.video.duration) : "?") + "s" : "--";
     const mode = NEXT_MODES[cfg.nextMode][0];
     const warning = state.kind === "warning" || state.kind === "error";
     setText(ui.pillMode, cfg.enabled ? mode : "off");
@@ -2507,19 +2627,20 @@
     if (!cfg.panelOpen) return;
     setText(ui.enabledLabel, cfg.enabled ? "On" : "Off");
     setText(ui.status, state.label);
-    setText(ui.statusTime, reel ? progressText.replace("/", " / ") : "");
+    setText(ui.statusTime, reel?.video ? progressText.replace("/", " / ") : "");
     setText(ui.statusDetail, warning ? "Scroll down manually, or try Next now again." :
       state.label === "Replaying this Reel" ? "Length skip paused for this Reel. Next when finished still applies." :
       timedPause ? "Resumes in " + pauseLeft :
       (reel?.owner ? "@" + reel.owner + " · " : "") + "Limit " + cfg.maxSeconds + "s · " + mode);
     setText(ui.modeHelp, NEXT_MODES[cfg.nextMode][1]);
-    const ratio = reel && Number.isFinite(reel.video.duration) && reel.video.duration > 0 ? Math.min(1, reel.video.currentTime / reel.video.duration) : 0;
+    ui.progress.hidden = !reel?.video;
+    const ratio = reel?.video && Number.isFinite(reel.video.duration) && reel.video.duration > 0 ? Math.min(1, reel.video.currentTime / reel.video.duration) : 0;
     ui.progressFill.style.width = (ratio * 100).toFixed(1) + "%";
     ui.progress.setAttribute("aria-valuemin", "0");
     ui.progress.setAttribute("aria-valuemax", "100");
     ui.progress.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
     ui.next.disabled = !reel || !isReelsPage() || navigation.state !== "watching";
-    ui.protect.disabled = !reel || !isReelsPage();
+    ui.protect.disabled = !reel?.video || !isReelsPage();
     const protectedReel = Boolean(reel && sessionControl.protectedId === reel.id);
     ui.protect.setAttribute("aria-pressed", String(protectedReel));
     setText(ui.protect.label, protectedReel ? "Watching in full" : "Watch in full");
