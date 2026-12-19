@@ -1,143 +1,50 @@
+# InstaDoomScroller
 
-# Instareeler
-
-A Tampermonkey/Violentmonkey userscript for automating Instagram Reels viewing.
-
-Instareeler watches the active Reel, skips long videos, moves to the next Reel when the current one ends, and keeps lightweight viewing statistics. Its default navigation mode uses Instagram's preloaded Reel shortcodes and opens the next Reel URL directly, which is usually more reliable than synthetic keyboard, wheel, or scroll events.
-
-## Features
-
-- Detects the currently visible/active Instagram Reel video.
-- Advances when the active Reel ends.
-- Skips Reels longer than a configurable threshold, default `30` seconds.
-- Uses URL-based navigation from preloaded Reel queues when possible.
-- Harvests Reel shortcodes from hydration scripts and Instagram network responses.
-- Tracks viewing stats in `localStorage`.
-- Provides a compact top-right control panel.
-- Avoids full-page `MutationObserver` usage and heavy DOM rescans.
-- Supports fallback next modes: button, keyboard, wheel, scroll, and feed reset.
+**Auto-scroll for Instagram Reels**, with long-video skipping and local watch stats. This userscript moves through Reels on Instagram’s website, trying to stay on the page rather than reloading it.
 
 ## Install
 
-1. Install [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
-2. https://git.ebalazs.com/root/InstagramReeler/raw/branch/main/instareeler.user.js
-3. Your userscript manager should prompt you to install it.
-4. Open Instagram Reels:
-   - `https://www.instagram.com/reels/`
-   - `https://www.instagram.com/reel/<code>/`
-   - `https://www.instagram.com/reels/<code>/`
+1. Install a browser userscript manager such as [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
+2. [Install InstaDoomScroller](https://raw.githubusercontent.com/balu100/InstaDoomScroller/main/InstaDoomScroller.user.js) and confirm in your manager.
+3. Open or reload [Instagram Reels](https://www.instagram.com/reels/). Click the InstaDoomScroller badge in the top-right corner to open the controls.
 
-![Screenshot](https://git.ebalazs.com/root/InstagramReeler/raw/branch/main/InstagramReeler.png)
-
-## GitHub Update URLs
-
-```js
-// @homepageURL  https://git.ebalazs.com/root/InstagramReeler
-// @supportURL   https://git.ebalazs.com/root/InstagramReeler/issues
-// @downloadURL  https://git.ebalazs.com/root/InstagramReeler/raw/branch/main/instareeler.user.js
-// @updateURL    https://git.ebalazs.com/root/InstagramReeler/raw/branch/main/instareeler.user.js
-```
+**Upgrading from InstagramReeler?** Disable or remove the old script before installing this one, then reload Instagram. Settings and lifetime statistics carry over in the same browser profile. Old URL-first settings switch to **Smart**.
 
 ## Controls
 
-The script adds a compact pill in the top-right corner:
+- **Next when finished** advances when the Reel ends or naturally loops. **Next now** advances manually, even with automation paused.
+- **Skip long Reels** skips videos longer than **30 seconds** once playback reaches **2 seconds** by default. Change these thresholds or turn off the rule in **Controls**.
+- **Watch in full** exempts the current Reel from the length limit. **Next when finished** still applies. Use **Never skip long from** to exempt specific accounts from length-based skipping.
+- **Pause automation** temporarily pauses automatic advances for **2, 5, or 15 minutes**. To keep it off until you turn it back on, use the panel’s on/off toggle.
+- **Statistics** shows session and lifetime watch time, Reels watched, skips and URL fallbacks. By default, watch time counts only while a Reel is playing in a visible tab. Stats stay in your browser.
 
-- Enabled: `IG <mode> · <maxSeconds>s · <videosWatched>`
-- Disabled: `IG off`
+### How it moves to the next Reel
 
-Click the pill to open the settings panel.
+| Next Reel method | What it tries |
+| --- | --- |
+| **Smart** (default) | Scroll down in the current feed, then try Instagram’s Next button. A page load is the last resort: a Reel link already shown on the page, or the Reels feed from a single Reel if that fallback is enabled. |
+| **In-page** | Scroll down, then try Instagram’s Next button. No page load initiated by the script. |
+| **Scroll only** | Scroll down. No button or page fallback. |
 
-Panel actions:
+By default, automation stays in the foreground and respects paused videos and open dialogs. If the badge says **Next failed**, scroll manually or use **Next now** to try again. **Diagnostics** shows recent attempts and the queue built from rendered Reel links. The script does not use private Instagram APIs to build the queue.
 
-- `Next now`: manually advances to the next Reel.
-- `Refresh queue`: rescans script hydration blobs for Reel shortcodes.
-- `Reset stats`: clears stored viewing statistics.
-
-Hotkeys:
-
-- `Alt+I`: toggle the panel.
-- `Alt+N`: manually advance to the next Reel.
-- `Alt+Q`: refresh and log the queue state to the console.
-
-## Default Config
-
-```js
-{
-  enabled: true,
-  nextOnEnd: true,
-  skipLong: true,
-  maxSeconds: 30,
-  skipAfterSeconds: 2,
-  watchedAfterSeconds: 3,
-  cooldownMs: 3000,
-  pollMs: 900,
-  nextMode: "url",
-  feedFallback: true,
-  urlReplaceHistory: true,
-  panelOpen: false,
-  debug: false
-}
-```
-
-Config is persisted in `localStorage` under `igReelsAutoNext.v8.config`.
-
-Stats are persisted in `localStorage` under `igReelsAutoNext.v8.stats`.
-
-## Next Modes
-
-- `url`: navigate to the next shortcode from the preloaded queue. This is the default.
-- `auto`: try explicit next button, keyboard, wheel, scroll, URL queue, then feed fallback.
-- `button`: click only a visible button with an explicit next/down label.
-- `keyboard`: dispatch synthetic `ArrowDown`/`PageDown` events.
-- `wheel`: dispatch synthetic wheel events.
-- `scroll`: scroll the best detected scroll container.
-- `feed`: navigate back to `/reels/` when on a direct Reel URL.
-
-Synthetic events may be ignored by Instagram because script-dispatched events are not trusted by the browser. URL mode is preferred for that reason.
-
-## Stats
-
-Tracked stats:
-
-- Time spent
-- Videos seen
-- Videos watched
-- Skipped over max duration
-- Auto-next ended
-- Manual next
-- URL next
-
-Watch time only increases when:
-
-- an active video exists,
-- the document is visible,
-- the current page is a Reel page,
-- and the script is enabled.
-
-Each polling tick is capped to `2000ms` to avoid large jumps after sleep or tab suspension.
-
-## Reliability Notes
-
-Instagram's Reels DOM and hydration data change frequently. This script intentionally avoids brittle selectors where possible and relies on:
-
-- visible video scoring,
-- URL shortcode detection,
-- preloaded Relay/hydration queue extraction,
-- fetch/XHR queue harvesting,
-- and conservative fallback navigation.
-
-End-of-video handling waits for a real `ended` event or a detected loop/reset. It does not jump just because the video is near the end, so final punchlines and audio beats are preserved.
+| Shortcut | Action |
+| --- | --- |
+| `Alt+I` | Open or close the panel |
+| `Alt+N` | Go to the next Reel |
+| `Alt+Q` | Refresh the rendered-link queue and log it to the browser console |
 
 ## Development
 
-Syntax check:
+Node.js and Playwright are needed only for development tests, not to use the script.
 
-```powershell
-node --check .\instareeler.user.js
+```sh
+node --check InstaDoomScroller.user.js
+npm install --no-save playwright
+npx playwright install chromium
+node --test tests/browser-fixture.cjs
 ```
 
-The repository includes a captured Instagram source sample that can be used to test shortcode extraction locally.
+The tests run the full userscript on simulated Reels pages in Chromium without an Instagram account. They do not verify Instagram’s live, signed-in interface. If the site layout changes or a Reel won’t advance, include the navigation mode and what **Diagnostics** shows when you [report an issue](https://github.com/balu100/InstaDoomScroller/issues). Remove Reel links or account names before sharing a screenshot.
 
-## Disclaimer
-
-This is an unofficial userscript and is not affiliated with Instagram or Meta. Instagram may change its frontend behavior at any time, which can require script updates.
+Unofficial userscript. Not affiliated with Instagram or Meta.

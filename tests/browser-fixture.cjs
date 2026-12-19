@@ -1,0 +1,147 @@
+'use strict';
+// Browser-level regression tests. No account, Instagram network, video decoder or userscript manager needed.
+// npm install --no-save playwright && npx playwright install chromium
+// node --test tests/browser-fixture.cjs
+// Set USERSCRIPT and/or CHROMIUM_PATH to use a candidate file or a system Chromium.
+const {test,before,after}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const {chromium}=require('playwright');
+const source=fs.readFileSync(process.env.USERSCRIPT || path.join(__dirname,'..','InstaDoomScroller.user.js'),'utf8');
+const current='AAA00000001', following='BBB00000002', last='CCC00000003';
+const domain='https://www.instagram.com';
+let browser;
+before(async()=>{browser=await chromium.launch({...(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH}:{}),headless:true})});
+after(async()=>{await browser?.close()});
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+function markup(layout, code) {
+  const others=[current,following,last].filter(k=>k!==code);
+  const items=layout==='deck'?[code,...others]:[code];
+  const cards=items.map(k=>'<article data-code="'+k+'"><a href="/reel/'+k+'/"><video preload="none"></video></a></article>').join('');
+  return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{padding:0;margin:0}body{background:black;color:white}main{height:470px}#deck{width:350px;height:470px;overflow-y:'+ (layout==='deck'?'auto':'hidden')+';scroll-snap-type:y mandatory}article,a,video{display:block;width:350px;height:470px;scroll-snap-align:start}button{position:fixed;right:4px;top:10px}#decoy{height:'+(layout==='deck'?'800px':'0')+'}</style><main><div id="deck">'+cards+'</div>'+(layout==='dead'?'':'<button aria-label="Next reel" id="native">Down</button>')+'</main><div id="decoy"></div><script>window.nativeClicks=0;'+
+  'window.media=new Map();function wire(v,k){const m={ended:false,paused:false,duration:12,currentTime:1,readyState:4,currentSrc:"https://media.invalid/"+k+".mp4",seeking:false};window.media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}})};'+
+  'for(const v of document.querySelectorAll("video"))wire(v,v.closest("article").dataset.code);'+
+  'window.endReel=(index=0)=>{const v=document.querySelectorAll("video")[index];Object.assign(media.get(v),{ended:true,paused:true,currentTime:media.get(v).duration});v.dispatchEvent(new Event("ended"))};'+
+  'document.querySelector("#native")?.addEventListener("click",()=>{window.nativeClicks++;'+(layout==='button'?'const a=document.querySelector("article a");a.href="/reel/'+following+'/";a.closest("article").dataset.code="'+following+'";wire(a.querySelector("video"),"'+following+'")':'')+'});</script>';
+}
+async function run(t,{layout='deck',settings={},route='/reels/'+current+'/',extra=''}={}) {
+  const context=await browser.newContext({viewport:{width:430,height:500},serviceWorkers:'block'});t.after(()=>context.close());
+  const page=await context.newPage();const docs=[],errors=[];const bad=[];
+  await context.route('**/*',async r=>{
+    const url=new URL(r.request().url());
+    if(r.request().resourceType()==='document'&&url.origin===domain) {
+      docs.push(url.pathname);const code=url.pathname.match(/^\/reels?\/([a-z0-9]+)\//i)?.[1]||current;
+      return r.fulfill({contentType:'text/html',body:markup(layout,code)});
+    }
+    bad.push(url.host);return r.abort();
+  });
+  page.on('pageerror',e=>errors.push(String(e)));
+  const pre='if(!sessionStorage.getItem("test-seed")){sessionStorage.setItem("test-seed","1");localStorage.setItem("igReelsAutoNext.v8.config",'+JSON.stringify(JSON.stringify({pollMs:250,...settings}))+');}';
+  await page.addInitScript({content:pre+'\n'+extra+'\n'+source});
+  await page.goto(domain+route);
+  if(/^\/reels?\//.test(route))await page.waitForFunction(()=> document.querySelector('video')&&window.media&&[...document.querySelectorAll('div[id]')].some(e=>e.shadowRoot),{},{timeout:4000});
+  await pause(450);
+  t.after(()=>{assert.deepEqual(errors,[],'uncaught userscript error');assert.deepEqual(bad,[],'no external traffic')});
+  return {page,docs};
+}
+async function assertDeck(page,docs){
+ await page.waitForFunction(()=>document.querySelector('#deck').scrollTop>350,{},{timeout:5000});
+ await pause(3100);
+ const state=await page.evaluate(()=>({top:document.querySelector('#deck').scrollTop,outer:window.scrollY,clicks:window.nativeClicks}));
+ assert.ok(state.top<650,'must not skip two cards');assert.equal(state.outer,0,'must not scroll outer window');assert.equal(state.clicks,0,'must not click button after successful scroll');assert.equal(docs.length,1,'must not reload after successful scroll');
+}
+test('real nested scroller advances once; no native Next click or document reload',async t=>{
+ const {page,docs}=await run(t);await page.getByRole('button',{name:/settings$/i}).first().click();await page.getByRole('button',{name:'Next now',exact:true}).click();await assertDeck(page,docs);
+});
+test('existing v11 URL-first preference uses the new scroll-first path',async t=>{
+ const {page,docs}=await run(t,{settings:{nextMode:'url'}});await page.keyboard.press('Alt+n');await assertDeck(page,docs);
+});
+test('ended visible reel advances once and repeated ended events do not overshoot',async t=>{
+ const {page,docs}=await run(t);await page.evaluate(()=>{window.endReel();window.endReel()});await assertDeck(page,docs);
+});
+test('long playing reel advances; paused long reel remains in place',async t=>{
+ const {page,docs}=await run(t);await page.evaluate(()=>{Object.assign(media.get(document.querySelector('video')),{duration:90,currentTime:4,paused:true})});await pause(1100);
+ assert.equal(await page.locator('#deck').evaluate(x=>x.scrollTop),0);assert.equal(docs.length,1);
+ await page.evaluate(()=>{media.get(document.querySelector('video')).paused=false});await assertDeck(page,docs);
+});
+test('an open dialog prevents an automatic long skip',async t=>{
+ const {page,docs}=await run(t);await page.evaluate(()=>{const d=document.createElement('div');d.setAttribute('role','dialog');d.textContent='Comments';d.style='position:fixed;inset:0';document.body.append(d);Object.assign(media.get(document.querySelector('video')),{duration:120,currentTime:5})});
+ await pause(1100);assert.equal(await page.locator('#deck').evaluate(x=>x.scrollTop),0);assert.equal(docs.length,1);
+});
+test('on a non-Reels route Alt+N leaves the page alone',async t=>{
+ const {page,docs}=await run(t,{route:'/explore/'});await page.keyboard.press('Alt+n');await pause(700);assert.equal(docs.length,1);assert.equal(await page.locator('#deck').evaluate(x=>x.scrollTop),0);
+});
+test('native Next button before any document navigation when scrolling is unavailable',async t=>{
+ const {page,docs}=await run(t,{layout:'button'});await page.keyboard.press('Alt+n');
+ await page.waitForFunction(()=>window.nativeClicks>0,{},{timeout:5500});await pause(3400);
+ assert.equal(docs.length,1);assert.equal(await page.evaluate(()=>window.nativeClicks),1);
+});
+test('a passive ended event on an offscreen reel must not skip the visible reel',async t=>{
+ const {page,docs}=await run(t);await page.evaluate(()=>{const deck=document.querySelector('#deck');deck.scrollTo({top:470,behavior:'instant'});window.endReel(0)});
+ await pause(1600);assert.equal(docs.length,1);assert.equal(await page.locator('#deck').evaluate(x=>x.scrollTop),470);
+});
+test('a disabled installation does not advance on an ended event',async t=>{
+ const {page,docs}=await run(t,{settings:{enabled:false}});await page.evaluate(()=>window.endReel());await pause(1000);assert.equal(docs.length,1);assert.equal(await page.locator('#deck').evaluate(x=>x.scrollTop),0);
+});
+
+async function addFixtureLinks(page){
+ await page.evaluate(({good})=>{
+  for(const href of ['https://outside.invalid/reel/ZZZ00000000/','/reel/'+good+'/']) {
+   const a=document.createElement('a');a.textContent='Rendered Reel';a.href=href;a.style='position:fixed;top:3px;left:1px;height:20px;width:50px';document.querySelector('main').append(a);
+  }
+ },{good:following});
+}
+test('Auto uses a rendered same-origin Reel URL only after native Next fails and confirms the destination',async t=>{
+ // No scrollable area. The visible native button records an attempt but does not advance this fixture.
+ const {page,docs}=await run(t,{layout:'button-noop'});await addFixtureLinks(page);
+ await page.evaluate(()=>document.querySelector('#native').addEventListener('click',()=>sessionStorage.setItem('test-native-at',String(Date.now()))));
+ await page.keyboard.press('Alt+n');
+ await page.waitForFunction(()=>!!sessionStorage.getItem('test-native-at'),{},{timeout:2000});assert.equal(docs.length,1);
+ await page.waitForURL(domain+'/reel/'+following+'/',{timeout:8000});await pause(1600);
+ assert.equal(await page.evaluate(()=>document.querySelector('article').dataset.code),following);
+ assert.equal(docs.length,2,'only one URL navigation');assert.ok(await page.evaluate(()=>Number(sessionStorage.getItem('test-native-at'))>0));
+ await page.waitForFunction(()=>JSON.parse(localStorage.getItem('igReelsAutoNext.v8.stats')||'{}').manualNext===1,{},{timeout:7000});
+});
+test('Scroll only: no URL navigation and no native button, even if a rendered Reel link exists',async t=>{
+ const {page,docs}=await run(t,{layout:'button',settings:{nextMode:'scroll'}});await addFixtureLinks(page);await page.keyboard.press('Alt+n');await pause(3400);
+ assert.equal(docs.length,1);assert.equal(await page.evaluate(()=>window.nativeClicks),0);assert.equal(await page.locator('article').getAttribute('data-code'),current);
+});
+
+test('a video fully clipped by its feed cannot beat the actually visible smaller card',async t=>{
+ const {page,docs}=await run(t);
+ await page.setViewportSize({width:1000,height:1000});
+ await page.addStyleTag({content:'#deck{position:fixed;left:250px;top:60px;width:500px;height:450px;overflow:auto;scroll-snap-type:none}#deck article,#deck a{width:500px;height:460px}#deck video{width:500px;height:450px}#deck article:first-child video{width:330px;height:385px;margin-left:85px;transform:translateY(40px)}'});
+ await page.evaluate(()=>{const vs=document.querySelectorAll('video');Object.assign(media.get(vs[0]),{currentTime:2,duration:12});Object.assign(media.get(vs[1]),{currentTime:4,duration:21})});
+ const pillProgress=page.locator('.pill-progress');await pause(900);
+ assert.equal(await pillProgress.textContent(),'2/12s','must report playback of the visible first card');assert.equal(docs.length,1);
+});
+test('when the nearest scroll box is already at its bottom, use the outer feed',async t=>{
+ const {page,docs}=await run(t);
+ await page.evaluate(()=>{const v=document.querySelector('video');const inner=document.createElement('div');inner.style='height:385px;overflow:auto;';v.replaceWith(inner);inner.append(v);v.style.height='385px';const fill=document.createElement('div');fill.style.height='4px';inner.append(fill);inner.scrollTop=4;if(inner.scrollTop!==4)throw Error('fixture did not exhaust inner scroller')});
+ await page.keyboard.press('Alt+n');await assertDeck(page,docs);
+});
+
+
+test('mode help works without hover and a failed advance is visible with the panel closed',async t=>{
+ const {page,docs}=await run(t,{layout:'dead'});
+ const pill=page.getByRole('button',{name:/settings$/i}).first();
+ await pill.click();
+ const modes=page.getByRole('group',{name:'Next Reel method'});
+ await modes.getByRole('button',{name:'Scroll only',exact:true}).click();
+ assert.match(await page.locator('#ir-mode-help').textContent(),/No button or page load/i);
+ await page.getByRole('button',{name:'Next now',exact:true}).click();
+ await pill.click();
+ assert.equal(await page.locator('.pill-progress').textContent(),'Next failed');
+ assert.equal(docs.length,1);
+});
+test('reset confirmation focuses Cancel and restores focus to Reset statistics',async t=>{
+ const {page}=await run(t);
+ await page.getByRole('button',{name:/settings$/i}).first().click();
+ await page.getByRole('tab',{name:'Statistics',exact:true}).click();
+ await page.getByRole('button',{name:'Reset statistics',exact:true}).click();
+ const focusText=()=>page.evaluate(()=>document.querySelector('#insta-doom-scroller').shadowRoot.activeElement?.textContent.trim());
+ assert.equal(await focusText(),'Cancel');
+ await page.keyboard.press('Enter');
+ assert.equal(await focusText(),'Reset statistics');
+});

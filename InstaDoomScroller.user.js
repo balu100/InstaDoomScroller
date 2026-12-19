@@ -1,21 +1,27 @@
 // ==UserScript==
-// @name         InstagramReeler
-// @namespace    local.ig.reels.autonext.clean.stats.urlqueue
-// @version      11.0.0
-// @description  Reliable Instagram Reels auto-next, long-video skipping, queue navigation, controls, and viewing stats.
+// @name         InstaDoomScroller
+// @namespace    https://github.com/balu100/InstaDoomScroller
+// @version      12.0.0
+// @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
-// @homepageURL  https://git.ebalazs.com/root/InstagramReeler
-// @supportURL   https://git.ebalazs.com/root/InstagramReeler/issues
-// @downloadURL  https://git.ebalazs.com/root/InstagramReeler/raw/branch/main/instareeler.user.js
-// @updateURL    https://git.ebalazs.com/root/InstagramReeler/raw/branch/main/instareeler.user.js
+// @homepageURL  https://github.com/balu100/InstaDoomScroller
+// @supportURL   https://github.com/balu100/InstaDoomScroller/issues
+// @downloadURL  https://raw.githubusercontent.com/balu100/InstaDoomScroller/main/InstaDoomScroller.user.js
+// @updateURL    https://raw.githubusercontent.com/balu100/InstaDoomScroller/main/InstaDoomScroller.user.js
 // @run-at       document-start
+// @noframes
 // @grant        none
 // ==/UserScript==
 
 (() => {
   "use strict";
 
-  const VERSION = "11.0.0";
+  // A repeated injection must not start a second poller or duplicate hotkeys.
+  const instance = Symbol.for("balu100.InstaDoomScroller.running");
+  if (window.top !== window.self || window[instance]) return;
+  window[instance] = true;
+
+  const VERSION = "12.0.0";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -24,28 +30,20 @@
   const CONTROL_SESSION_KEY = "igReelsAutoNext.v11.controls";
   const PENDING_NAV_KEY = "igReelsAutoNext.v11.pendingNavigation";
   const CODE_RE = /^[A-Za-z0-9_-]{8,24}$/;
-  const PUBLIC_NEXT_MODES = new Set(["url", "auto", "button", "feed"]);
+  const NEXT_MODES = {
+    auto: ["Smart", "Scrolls down first. If that fails, tries Instagram’s Next button, then a page load."],
+    "in-page": ["In-page", "Scrolls down, then tries Instagram’s Next button. Never reloads the page."],
+    scroll: ["Scroll only", "Only scrolls down in the current feed. No button or page load."],
+  };
+  const PUBLIC_NEXT_MODES = new Set(Object.keys(NEXT_MODES));
   const QUEUE_TTL_MS = 2 * 60 * 60 * 1000;
   const QUEUE_SCAN_MIN_MS = 15000;
   const QUEUE_MAX_CODES = 500;
   const VISITED_MAX_CODES = 600;
-  const MAX_NETWORK_TEXT_BYTES = 5 * 1024 * 1024;
   const NAVIGATION_WAIT_MS = 2600;
   const URL_LOAD_WAIT_MS = 20000;
   const NAVIGATION_STABLE_MS = 350;
-  const MAX_INSPECTIONS = 2;
-  const MAX_PAYLOAD_NODES = 30000;
-  const UI_ROOT_ID = "instagram-reeler-v10";
-  const REEL_PAYLOAD_MARKERS = [
-    "xdt_api__v1__clips__home__connection_v2",
-    "PolarisClips",
-    "clips__home",
-    "clips_home",
-    '"product_type":"clips"',
-    '\\"product_type\\":\\"clips\\"',
-    '"reels_media"',
-    '\\"reels_media\\"',
-  ];
+  const UI_ROOT_ID = "insta-doom-scroller";
 
   const DEFAULT_CFG = {
     enabled: true,
@@ -56,7 +54,7 @@
     watchedAfterSeconds: 3,
     cooldownMs: 3000,
     pollMs: 900,
-    nextMode: "url",
+    nextMode: "auto",
     feedFallback: true,
     urlReplaceHistory: true,
     pauseOnDialogs: true,
@@ -78,11 +76,13 @@
     autoNextEnd: 0,
     manualNext: 0,
     urlNext: 0,
-    resetAt: Date.now(),
+    resetAt: 0,
   };
 
   let cfg = normalizeCfg(readJson("localStorage", CFG_KEY, DEFAULT_CFG));
   let stats = normalizeStats(readJson("localStorage", STATS_KEY, DEFAULT_STATS));
+  let savedStats = { ...stats };
+  const countedKeys = Object.keys(DEFAULT_STATS).filter(key => key !== "resetAt");
   let sessionStats = normalizeStats(readJson("sessionStorage", SESSION_STATS_KEY, freshStats()));
   let statusText = "starting";
   let pillMiddleText = "waiting";
@@ -93,15 +93,14 @@
   let lastActiveCode = null;
   let pollTimer = null;
   let appStarted = false;
-  let networkHooksInstalled = false;
-  let processedScripts = new WeakSet();
   let nextVideoElementId = 1;
   let queueCodes = [];
   let queueSeen = new Set();
+  let queuePaths = new Map();
+  let failedQueueUntil = new Map();
   let visitedOrder = [];
   let visitedCodes = new Set();
   let currentReel = null;
-  let inspectionCount = 0;
   let actionsRevision = 0;
   let retryAfterAt = 0;
   let runtimeError = null;
@@ -118,9 +117,6 @@
   const videosWithEndListener = new WeakSet();
   const videoBindings = new WeakMap();
   const videoPlayback = new WeakMap();
-  const inspectionReaders = new Set();
-  const XHR_META = Symbol("instagramReelerXhrMeta");
-
   const activeTracker = {
     id: null,
     watchedMs: 0,
@@ -161,7 +157,7 @@
   };
 
   function log(...args) {
-    if (cfg.debug) console.log(`[InstagramReeler v${VERSION}]`, ...args);
+    if (cfg.debug) console.log(`[InstaDoomScroller v${VERSION}]`, ...args);
   }
 
   function readJson(storageName, key, fallback) {
@@ -170,7 +166,7 @@
       const raw = storage.getItem(key);
       return raw ? { ...fallback, ...JSON.parse(raw) } : { ...fallback };
     } catch (err) {
-      console.warn(`[InstagramReeler] Could not read ${key}`, err);
+      console.warn(`[InstaDoomScroller] Could not read ${key}`, err);
       return { ...fallback };
     }
   }
@@ -193,7 +189,9 @@
 
   function normalizeCfg(value) {
     let nextMode = value.nextMode;
-    if (["keyboard", "wheel", "scroll"].includes(nextMode)) nextMode = "auto";
+    // Migrate old single-strategy modes; no saved setting can silently force a page load first.
+    if (nextMode === "button") nextMode = "in-page";
+    if (["url", "feed", "keyboard", "wheel"].includes(nextMode)) nextMode = "auto";
     if (!PUBLIC_NEXT_MODES.has(nextMode)) nextMode = DEFAULT_CFG.nextMode;
 
     return {
@@ -254,9 +252,13 @@
   function saveCfg(reschedulePoll = false) {
     cfg = normalizeCfg(cfg);
     writeJson("localStorage", CFG_KEY, cfg);
+    if ((!cfg.nextOnEnd || !cfg.enabled) && currentReel) {
+      const playback = videoPlayback.get(currentReel.video);
+      if (playback) { playback.pendingEnd = false; playback.pendingLoop = false; }
+    }
+    if ((navigation.type === "long" && !cfg.skipLong) || (navigation.type === "end" && !cfg.nextOnEnd)) cancelNavigation("Playback setting changed");
     if (!cfg.enabled) {
       if (navigation.type !== "manual") cancelNavigation("Automation disabled");
-      cancelInspections();
       resetEndProbe();
     }
     updateUI();
@@ -267,7 +269,22 @@
     const now = Date.now();
     if (!force && now - lastStatsSaveAt < 5000) return;
     lastStatsSaveAt = now;
-    writeJson("localStorage", STATS_KEY, stats);
+    // An idle tab closing must never replace a newer total with its old snapshot.
+    // Merge only this tab's increments, and never resurrect totals after Reset.
+    if (countedKeys.some(key => stats[key] !== savedStats[key])) {
+      const latest = normalizeStats(readJson("localStorage", STATS_KEY, savedStats));
+      if (latest.resetAt !== savedStats.resetAt) {
+        stats = latest;
+        savedStats = { ...latest };
+      } else {
+        const merged = { ...latest };
+        for (const key of countedKeys) merged[key] += Math.max(0, stats[key] - savedStats[key]);
+        if (writeJson("localStorage", STATS_KEY, merged)) {
+          stats = merged;
+          savedStats = { ...merged };
+        }
+      }
+    }
     writeJson("sessionStorage", SESSION_STATS_KEY, sessionStats);
   }
 
@@ -278,6 +295,9 @@
 
   function resetStats() {
     stats = freshStats();
+    stats.resetAt = Math.max(stats.resetAt, savedStats.resetAt + 1);
+    savedStats = { ...stats };
+    writeJson("localStorage", STATS_KEY, stats);
     sessionStats = freshStats();
     activeTracker.id = null;
     activeTracker.watchedMs = 0;
@@ -322,7 +342,7 @@
   }
 
   function reelCodeFromPath(path) {
-    const match = String(path || "").match(/^\/reels?\/([^/?#]+)(?:\/|$)/);
+    const match = String(path || "").match(/^\/reels?\/([^/?#]+)\/?$/);
     if (!match || !CODE_RE.test(match[1])) return null;
     return match[1];
   }
@@ -330,9 +350,10 @@
   function reelCodeFromUrlLike(value) {
     if (!value) return null;
     try {
-      return reelCodeFromPath(new URL(value, location.origin).pathname);
+      const u = new URL(value, location.origin);
+      return u.origin === location.origin ? reelCodeFromPath(u.pathname) : null;
     } catch {
-      return reelCodeFromPath(value);
+      return null;
     }
   }
 
@@ -348,7 +369,7 @@
     return Boolean(currentReelCode());
   }
 
-  function rectVisibility(el) {
+  function rectVisibility(el, clips = new Map()) {
     if (!el?.isConnected) return null;
     const style = getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
@@ -357,8 +378,30 @@
 
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const visibleWidth = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0));
-    const visibleHeight = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
+    let left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+    let top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+    // Viewport intersection is insufficient inside Instagram's clipped, nested feed.
+    // Share ancestor geometry while ranking videos in the same pass.
+    for (let ancestor = el.parentElement; ancestor && ancestor !== document.documentElement && ancestor !== document.body; ancestor = ancestor.parentElement) {
+      if (!clips.has(ancestor)) {
+        const aStyle = getComputedStyle(ancestor);
+        const clipX = /^(auto|scroll|overlay|hidden|clip)$/.test(aStyle.overflowX);
+        const clipY = /^(auto|scroll|overlay|hidden|clip)$/.test(aStyle.overflowY);
+        if (!clipX && !clipY) clips.set(ancestor, null);
+        else {
+          const box = ancestor.getBoundingClientRect();
+          const x = box.left + ancestor.clientLeft;
+          const y = box.top + ancestor.clientTop;
+          clips.set(ancestor, { clipX, clipY, x, y, right: x + ancestor.clientWidth, bottom: y + ancestor.clientHeight });
+        }
+      }
+      const c = clips.get(ancestor);
+      if (c?.clipX) { left = Math.max(left, c.x); right = Math.min(right, c.right); }
+      if (c?.clipY) { top = Math.max(top, c.y); bottom = Math.min(bottom, c.bottom); }
+      if (left >= right || top >= bottom) return null;
+    }
+    const visibleWidth = Math.max(0, right - left);
+    const visibleHeight = Math.max(0, bottom - top);
     const visibleArea = visibleWidth * visibleHeight;
     const elementArea = rect.width * rect.height;
     const ratio = visibleArea / Math.max(1, elementArea);
@@ -438,9 +481,10 @@
     const minVisibleArea = Math.min(12000, viewportArea * 0.02);
     const diagonal = Math.max(1, Math.hypot(innerWidth, innerHeight));
 
+    const clips = new Map();
     const candidates = [...document.querySelectorAll("video")]
       .map(video => {
-        const visibility = rectVisibility(video);
+        const visibility = rectVisibility(video, clips);
         if (!visibility || visibility.ratio <= 0.25 || visibility.visibleArea < minVisibleArea) return null;
         const areaScore = (visibility.visibleArea / viewportArea) * 1000;
         const ratioScore = visibility.ratio * 120;
@@ -464,11 +508,11 @@
     const previous = videoBindings.get(video);
     let code = linkCode;
     if (!code && previous?.src === src) {
-      code = previous.code || (routeCode !== previous.routeCode ? routeCode : null);
+      code = previous.code || (!previous.routeCode && routeCode ? routeCode : null);
     } else if (!code && (!previous || previous.readyState < 2 || routeCode !== previous.routeCode)) {
       code = routeCode;
     }
-    if (!linkCode && currentReel?.video !== video && currentReel?.code === routeCode &&
+    if (!linkCode && currentReel && currentReel.code === routeCode &&
         currentReel?.src && src && currentReel.src !== src) code = null;
     // A route can update before the video. Keep its identity bound to the loaded media.
     videoBindings.set(video, {
@@ -494,10 +538,14 @@
     const saved = readJson("sessionStorage", QUEUE_SESSION_KEY, {});
     if (!saved.savedAt || Date.now() - saved.savedAt > QUEUE_TTL_MS) return;
 
-    queueCodes = Array.isArray(saved.codes)
+    queueCodes = saved.source === "rendered-links" && Array.isArray(saved.codes)
       ? saved.codes.filter(code => typeof code === "string" && CODE_RE.test(code)).slice(-QUEUE_MAX_CODES)
       : [];
     queueSeen = new Set(queueCodes);
+    queuePaths = new Map(Object.entries(saved.paths || {}).filter(([code, value]) =>
+      queueSeen.has(code) && typeof value === "string" && renderedReelPath(value) === value && reelCodeFromPath(value) === code));
+    failedQueueUntil = new Map(Object.entries(saved.failedUntil || {}).filter(([code, value]) =>
+      queuePaths.has(code) && Number.isFinite(value) && value > Date.now() && value < Date.now() + 120000));
     visitedOrder = Array.isArray(saved.visited)
       ? saved.visited.filter(code => typeof code === "string" && CODE_RE.test(code)).slice(-VISITED_MAX_CODES)
       : [];
@@ -508,7 +556,10 @@
   function persistQueueSession() {
     writeJson("sessionStorage", QUEUE_SESSION_KEY, {
       savedAt: Date.now(),
+      source: "rendered-links",
       codes: queueCodes,
+      paths: Object.fromEntries(queuePaths),
+      failedUntil: Object.fromEntries(failedQueueUntil),
       visited: visitedOrder,
       lastActiveCode,
     });
@@ -517,175 +568,61 @@
   function clearQueueSession() {
     queueCodes = [];
     queueSeen = new Set();
+    queuePaths = new Map();
+    failedQueueUntil = new Map();
     visitedOrder = [];
     visitedCodes = new Set();
     lastActiveCode = null;
-    processedScripts = new WeakSet();
     persistQueueSession();
     recordAction("Queue and visited history cleared");
     updateUI();
   }
 
-  function hasReelPayloadMarker(text) {
-    return REEL_PAYLOAD_MARKERS.some(marker => text.includes(marker));
-  }
-
-  function collectShortcodes(text) {
-    const matches = [];
-    const seen = new Set();
-    const codePattern = /\\?"code\\?"\s*:\s*\\?"([A-Za-z0-9_-]+)\\?"/g;
-    const linkPattern = /\/reels?\/([A-Za-z0-9_-]{8,24})(?:\/|\\?"|[?#])/g;
-
-    for (const pattern of [codePattern, linkPattern]) {
-      for (const match of text.matchAll(pattern)) {
-        const code = match[1];
-        if (CODE_RE.test(code)) matches.push({ code, index: match.index });
-      }
-    }
-
-    return matches
-      .sort((a, b) => a.index - b.index)
-      .filter(({ code }) => {
-        if (seen.has(code)) return false;
-        seen.add(code);
-        return true;
-      })
-      .map(({ code }) => code);
-  }
-
-  function mergeQueueCodes(codes, source) {
-    let added = 0;
-    for (const code of codes) {
-      if (!CODE_RE.test(code) || queueSeen.has(code)) continue;
-      queueSeen.add(code);
-      queueCodes.push(code);
-      added++;
-    }
-
-    while (queueCodes.length > QUEUE_MAX_CODES) {
-      queueSeen.delete(queueCodes.shift());
-    }
-
-    if (added) {
-      persistQueueSession();
-      log("queue added", { source, added, total: queueCodes.length });
-    }
-    return added;
-  }
-
-  function isReelConnectionKey(key) {
-    return /^(?:xdt_api__v1__clips__[A-Za-z0-9_]+|clips_home|clips__home|reels_media)$/.test(key);
-  }
-
-  function codesFromPayload(payload, rootScoped = false) {
-    const codes = [];
-    let nodes = 0;
-    function visit(value, scoped, depth, key = "") {
-      if (++nodes > MAX_PAYLOAD_NODES || depth > 45 || value == null) return;
-      if (typeof value === "string") {
-        if (value.length <= MAX_NETWORK_TEXT_BYTES && hasReelPayloadMarker(value)) {
-          try { visit(JSON.parse(value), false, depth + 1); } catch {}
-        }
-        return;
-      }
-      if (typeof value !== "object") return;
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (nodes >= MAX_PAYLOAD_NODES) break;
-          visit(item, scoped, depth + 1, key);
-        }
-        return;
-      }
-      const isClip = value.product_type === "clips" || Boolean(value.clips_metadata);
-      const isOtherMedia = value.product_type && value.product_type !== "clips";
-      const mediaPosition = ["media", "node", "items", "reels_media", ""].includes(key);
-      if ((isClip || (scoped && mediaPosition && !isOtherMedia)) && typeof value.code === "string" && CODE_RE.test(value.code)) {
-        codes.push(value.code);
-      }
-      for (const childKey in value) {
-        if (nodes >= MAX_PAYLOAD_NODES) break;
-        if (!Object.hasOwn(value, childKey)) continue;
-        const child = value[childKey];
-        const childScoped = isReelConnectionKey(childKey) || (scoped && !isOtherMedia);
-        visit(child, childScoped, depth + 1, childKey);
-      }
-    }
-    visit(payload, rootScoped, 0);
-    return [...new Set(codes)];
-  }
-
-  function jsonContainerAt(text, start) {
-    const opening = text[start];
-    if (opening !== "{" && opening !== "[") return null;
-    const stack = [];
-    let quoted = false;
-    let escaped = false;
-    for (let index = start; index < text.length; index++) {
-      const char = text[index];
-      if (quoted) {
-        if (escaped) escaped = false;
-        else if (char === "\\") escaped = true;
-        else if (char === '"') quoted = false;
-      } else if (char === '"') quoted = true;
-      else if (char === "{" || char === "[") stack.push(char);
-      else if (char === "}" || char === "]") {
-        if (stack.pop() !== (char === "}" ? "{" : "[")) return null;
-        if (!stack.length) return text.slice(start, index + 1);
-      }
-    }
-    return null;
-  }
-
-  function harvestTrustedQueueText(text, source) {
-    if (typeof text !== "string" || !text || text.length > MAX_NETWORK_TEXT_BYTES) return 0;
-    const clean = text.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, "").trim();
+  function renderedReelPath(href) {
     try {
-      return mergeQueueCodes(codesFromPayload(JSON.parse(clean)), source);
-    } catch {}
-    let codes = [];
-    // Relay streams may contain separate JSON records or JSON inside executable script tags.
-    for (const line of clean.split("\n").slice(0, 150)) {
-      if (!hasReelPayloadMarker(line)) continue;
-      try { codes.push(...codesFromPayload(JSON.parse(line))); } catch {}
-    }
-    const variants = [clean];
-    if (clean.includes('\\"')) variants.push(clean.replace(/\\"/g, '"'));
-    for (const variant of variants) {
-      const fields = /"(xdt_api__v1__clips__[A-Za-z0-9_]+|clips_home|clips__home|reels_media)"\s*:\s*([\[{])/g;
-      for (const match of variant.matchAll(fields)) {
-        const fragment = jsonContainerAt(variant, match.index + match[0].length - 1);
-        if (!fragment) continue;
-        try { codes.push(...codesFromPayload(JSON.parse(fragment), true)); } catch {}
+      const url = new URL(href, location.origin);
+      return url.origin === location.origin && reelCodeFromPath(url.pathname) ? url.pathname : null;
+    } catch { return null; }
+  }
+
+  function mergeQueuePaths(paths) {
+    let changes = 0;
+    for (const path of paths) {
+      const code = reelCodeFromPath(path);
+      if (!code) continue;
+      if (!queueSeen.has(code)) {
+        queueSeen.add(code);
+        queueCodes.push(code);
+      }
+      if (queuePaths.get(code) !== path) {
+        queuePaths.set(code, path);
+        changes++;
       }
     }
-    return mergeQueueCodes([...new Set(codes)], source);
-  }
-
-  function collectDomReelLinks() {
-    const codes = [...document.querySelectorAll("video")]
-      .map(video => nearestReelLink(video))
-      .map(link => reelCodeFromUrlLike(link?.href))
-      .filter(Boolean);
-    return mergeQueueCodes(codes, "dom");
-  }
-
-  function extractPreloadedReelCodes(force = false) {
-    if (force) processedScripts = new WeakSet();
-
-    for (const script of document.scripts) {
-      if (processedScripts.has(script)) continue;
-      processedScripts.add(script);
-      const text = script.textContent || "";
-      if (text.length <= MAX_NETWORK_TEXT_BYTES && hasReelPayloadMarker(text)) harvestTrustedQueueText(text, "script");
+    while (queueCodes.length > QUEUE_MAX_CODES) {
+      const code = queueCodes.shift();
+      queueSeen.delete(code);
+      queuePaths.delete(code);
+      failedQueueUntil.delete(code);
     }
+    if (changes) persistQueueSession();
+  }
 
-    collectDomReelLinks();
+  function refreshRenderedQueue() {
+    // Only canonical, same-origin links already rendered by Instagram. No response
+    // hooks, private API calls, synthetic gestures or requests to build the queue.
+    if (!isReelsPage()) return queueCodes;
+    const scope = currentReel?.video.closest('main, [role="main"], [role="dialog"]') ||
+      document.querySelector('main, [role="main"]') || document.body;
+    if (!scope) return queueCodes;
+    const links = scope.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"]');
+    mergeQueuePaths(Array.from(links, a => renderedReelPath(a.href)).filter(Boolean));
     lastQueueScanAt = Date.now();
     return queueCodes;
   }
 
   function refreshQueueIfStale() {
-    if (Date.now() - lastQueueScanAt >= QUEUE_SCAN_MIN_MS) extractPreloadedReelCodes();
+    if (Date.now() - lastQueueScanAt >= QUEUE_SCAN_MIN_MS) refreshRenderedQueue();
     return queueCodes;
   }
 
@@ -703,7 +640,8 @@
     const ordered = index >= 0
       ? [...queueCodes.slice(index + 1), ...queueCodes.slice(0, index)]
       : [...queueCodes];
-    return ordered.find(code => code !== current && !visitedCodes.has(code)) || null;
+    return ordered.find(code => code !== current && queuePaths.has(code) && !visitedCodes.has(code) &&
+      !(failedQueueUntil.get(code) > Date.now())) || null;
   }
 
   function queueStatusText() {
@@ -713,263 +651,100 @@
     return `Queue ${queueCodes.length} · pos ${position} · next ${pickNextQueuedCode(current) || "none"} · visited ${visitedCodes.size}`;
   }
 
-  function bodyHint(body) {
-    try {
-      if (!body) return "";
-      if (typeof body === "string") return body.slice(0, 20000);
-      if (body instanceof URLSearchParams) return body.toString().slice(0, 20000);
-      if (body instanceof FormData) {
-        return [...body.entries()]
-          .map(([key, value]) => `${key}=${typeof value === "string" ? value : "[file]"}`)
-          .join("&")
-          .slice(0, 20000);
-      }
-    } catch {
-      return "";
-    }
-    return "";
-  }
-
-  function headersHint(headers) {
-    try {
-      const normalized = new Headers(headers || {});
-      return [
-        normalized.get("x-fb-friendly-name"),
-        normalized.get("x-root-field-name"),
-        normalized.get("x-instagram-ajax"),
-      ].filter(Boolean).join(" ");
-    } catch {
-      return "";
-    }
-  }
-
-  function requestLooksLikeReels(url, body = "", headers = "") {
-    let hostname = "";
-    try {
-      hostname = new URL(url, location.origin).hostname;
-    } catch {
-      return false;
-    }
-    if (!/(^|\.)instagram\.com$/i.test(hostname)) return false;
-    const hint = `${url} ${body} ${headers}`.toLowerCase();
-    return ["clips", "reels", "polarisclips", "xdt_api__v1__clips"].some(token => hint.includes(token));
-  }
-
-  function fetchRequestInfo(input, init) {
-    const request = typeof Request !== "undefined" && input instanceof Request ? input : null;
-    const url = request?.url || String(input || "");
-    const body = bodyHint(init?.body);
-    const headers = `${headersHint(request?.headers)} ${headersHint(init?.headers)}`;
-    return { url, isReel: requestLooksLikeReels(url, body, headers) };
-  }
-
-  function responseCanBeInspected(response) {
-    const type = response.headers?.get("content-type")?.toLowerCase() || "";
-    if (type && !/(json|javascript|text|html|x-www-form-urlencoded)/.test(type)) return false;
-    const length = Number(response.headers?.get("content-length") || 0);
-    return !length || length <= MAX_NETWORK_TEXT_BYTES;
-  }
-
-  function canHarvestNetwork() {
-    return cfg.enabled && isReelsPage() && !document.hidden;
-  }
-
-  function cancelInspections() {
-    for (const reader of inspectionReaders) reader.cancel().catch(() => {});
-  }
-
-  async function readBoundedResponse(response, limit = MAX_NETWORK_TEXT_BYTES) {
-    const reader = response.body?.getReader();
-    if (!reader) return null;
-    const decoder = new TextDecoder();
-    const chunks = [];
-    let bytes = 0;
-    let expired = false;
-    inspectionReaders.add(reader);
-    const timeout = setTimeout(() => {
-      expired = true;
-      reader.cancel().catch(() => {});
-    }, 8000);
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (expired || !canHarvestNetwork()) return null;
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > limit) return null;
-        chunks.push(decoder.decode(value, { stream: true }));
-      }
-      chunks.push(decoder.decode());
-      return chunks.join("");
-    } finally {
-      clearTimeout(timeout);
-      inspectionReaders.delete(reader);
-      if (expired || bytes > limit || !canHarvestNetwork()) reader.cancel().catch(() => {});
-      reader.releaseLock();
-    }
-  }
-
-  async function inspectFetchResponse(response, info) {
-    if (!canHarvestNetwork() || !info.isReel || inspectionCount >= MAX_INSPECTIONS || !responseCanBeInspected(response)) return;
-    inspectionCount++;
-    try {
-      const text = await readBoundedResponse(response.clone());
-      if (text && canHarvestNetwork()) {
-        const added = harvestTrustedQueueText(text, "fetch");
-        if (added) {
-          recordAction(`Queue received ${added} new Reels`, "info", "fetch");
-          updateUI();
-        }
-      }
-    } catch (err) {
-      log("fetch inspection failed", err);
-    } finally {
-      inspectionCount--;
-    }
-  }
-
-  function installNetworkQueueHarvesting() {
-    if (networkHooksInstalled) return;
-    networkHooksInstalled = true;
-
-    try {
-      const originalFetch = window.fetch;
-      if (typeof originalFetch === "function") {
-        window.fetch = function instagramReelerFetch(...args) {
-          const info = canHarvestNetwork() ? fetchRequestInfo(args[0], args[1]) : { isReel: false };
-          const result = originalFetch.apply(this, args);
-          if (info.isReel) {
-            Promise.resolve(result).then(response => inspectFetchResponse(response, info)).catch(() => {});
-          }
-          return result;
-        };
-      }
-    } catch (err) {
-      console.warn("[InstagramReeler] Fetch queue harvesting unavailable", err);
-    }
-
-    try {
-      const originalOpen = XMLHttpRequest.prototype.open;
-      const originalSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
-      const originalSend = XMLHttpRequest.prototype.send;
-
-      XMLHttpRequest.prototype.open = function instagramReelerOpen(method, url, ...rest) {
-        this[XHR_META] = { url: String(url || ""), headers: "" };
-        return originalOpen.call(this, method, url, ...rest);
-      };
-
-      XMLHttpRequest.prototype.setRequestHeader = function instagramReelerHeader(name, value) {
-        if (this[XHR_META] && /friendly|root-field|instagram/i.test(String(name))) {
-          this[XHR_META].headers += ` ${value}`;
-        }
-        return originalSetRequestHeader.call(this, name, value);
-      };
-
-      XMLHttpRequest.prototype.send = function instagramReelerSend(body) {
-        const meta = this[XHR_META] || { url: "", headers: "" };
-        const isReel = canHarvestNetwork() && requestLooksLikeReels(meta.url, bodyHint(body), meta.headers);
-        if (isReel) {
-          this.addEventListener("loadend", () => {
-            try {
-              if (!canHarvestNetwork()) return;
-              const contentType = this.getResponseHeader("content-type")?.toLowerCase() || "";
-              const contentLength = Number(this.getResponseHeader("content-length") || 0);
-              if (contentType && !/(json|javascript|text|html)/.test(contentType)) return;
-              if (contentLength > MAX_NETWORK_TEXT_BYTES) return;
-              let added = 0;
-              if (!this.responseType || this.responseType === "text") {
-                const text = this.responseText || "";
-                if (text.length <= MAX_NETWORK_TEXT_BYTES) added = harvestTrustedQueueText(text, "xhr");
-              } else if (this.responseType === "json" && this.response) {
-                added = mergeQueueCodes(codesFromPayload(this.response), "xhr");
-              }
-              if (added) {
-                recordAction(`Queue received ${added} new Reels`, "info", "xhr");
-                updateUI();
-              }
-            } catch (err) {
-              log("xhr inspection failed", err);
-            }
-          }, { once: true });
-        }
-        return originalSend.call(this, body);
-      };
-    } catch (err) {
-      console.warn("[InstagramReeler] XHR queue harvesting unavailable", err);
-    }
-  }
-
   function elementIsVisible(el) {
     const visibility = rectVisibility(el);
     return Boolean(visibility && visibility.visibleArea > 64);
   }
 
-  function clickExactNextButton() {
-    const reel = getActiveReel();
-    const scope = reel?.video.closest('main, [role="dialog"]') || document.querySelector("main") || document;
-    const elements = scope.querySelectorAll('button, div[role="button"], a[role="button"]');
-    for (const el of elements) {
-      if (ui.root?.contains(el) || el.getAttribute("aria-disabled") === "true" || el.disabled) continue;
-      const labels = [el.getAttribute("aria-label"), el.getAttribute("title")].filter(Boolean);
-      const matches = labels.some(label => /^(?:(?:go|scroll|move)\s+(?:to\s+)?(?:the\s+)?)?(?:next(?:\s+(?:reel|video))?|down|következő(?:\s+(?:reel|videó))?|tovább)$/i.test(label.trim()));
-      if (!matches || !elementIsVisible(el)) continue;
-      el.click();
-      return true;
+  function clickExactNextButton(reel) {
+    const scope = reel?.video.closest('[role="dialog"], main, [role="main"]') ||
+      document.querySelector('main, [role="main"]') || document.body;
+    if (!scope) return false;
+    const explicit = /^(?:(?:go|scroll|move)\s+(?:to\s+)?(?:the\s+)?)?(?:next\s+(?:reel|video)|következő\s+(?:reel|videó))$/i;
+    const generic = /^(?:next|down|scroll down|következő|lefelé)$/i;
+    const area = reel.video.getBoundingClientRect();
+    let localButton = null;
+    for (const el of scope.querySelectorAll('button, [role="button"]')) {
+      if (el.disabled || el.closest('[aria-disabled="true"], [aria-hidden="true"], [inert], [role="menu"], nav') ||
+          !elementIsVisible(el) || (el.closest('[role="dialog"]') && !el.closest('[role="dialog"]').contains(reel.video))) continue;
+      const card = el.closest('article, [role="article"]');
+      if (card && !card.contains(reel.video)) continue;
+      const icon = el.querySelector('svg[aria-label], svg title, img[alt]');
+      const labels = [el.getAttribute("aria-label"), el.title, icon?.getAttribute("aria-label"),
+        icon?.getAttribute("alt"), icon?.textContent, el.textContent];
+      const names = labels.filter(Boolean).map(name => name.trim());
+      const region = el.closest('aside, [role="complementary"], [aria-roledescription="carousel"], [role="listbox"]');
+      if (region && !region.contains(reel.video)) continue;
+      if (names.some(name => explicit.test(name))) { el.click(); return true; }
+      if (!names.some(name => generic.test(name)) || localButton) continue;
+      // "Next" is also used by unrelated carousels. Only consider an unqualified
+      // arrow in the Reel's own card or immediately beside the active video.
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if ((card && card.contains(reel.video)) ||
+          (cx >= area.left - 80 && cx <= area.right + 80 && cy >= area.top && cy <= area.bottom &&
+           (el.parentElement?.contains(reel.video) || el.parentElement?.parentElement?.contains(reel.video)))) localButton = el;
     }
-    return false;
-  }
-
-  function dispatchKey(key, code, keyCode) {
-    const options = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true, composed: true };
-    const target = document.querySelector("main") || document.body || document.documentElement;
-    target.dispatchEvent(new KeyboardEvent("keydown", options));
-    target.dispatchEvent(new KeyboardEvent("keyup", options));
-  }
-
-  function nextKeyboard() {
-    dispatchKey("ArrowDown", "ArrowDown", 40);
+    if (!localButton) return false;
+    localButton.click();
     return true;
   }
 
-  function findBestScrollContainer(reel) {
-    const candidates = [document.scrollingElement];
-    let ancestor = reel?.video.parentElement;
-    for (let depth = 0; ancestor && depth < 12; depth++, ancestor = ancestor.parentElement) candidates.push(ancestor);
-
-    return candidates
-      .filter(el => el instanceof Element && el.scrollHeight > el.clientHeight + 100)
-      .map(el => {
-        const rect = el.getBoundingClientRect();
-        let score = Math.min(rect.height, innerHeight) / 10;
-        if (reel?.video && el.contains(reel.video)) score += 100;
-        if (el === document.scrollingElement) score += 50;
-        if (el.tagName === "MAIN") score += 30;
-        return { el, score };
-      })
-      .sort((a, b) => b.score - a.score)[0]?.el || document.scrollingElement || document.documentElement;
+  function scrollContainers(video) {
+    // Look outward for the active Reel's actual feed. An inner overflowing
+    // wrapper need not be the scroll-snap container.
+    const containers = [];
+    for (let el = video.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      if (el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2 &&
+          /^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY)) containers.push(el);
+    }
+    const root = document.scrollingElement;
+    if (root && ![document.documentElement, document.body].some(el => el &&
+        /^(hidden|clip)$/.test(getComputedStyle(el).overflowY))) containers.push(root);
+    return containers;
   }
 
   function nextScroll(reel) {
-    const container = findBestScrollContainer(reel);
-    if (!container) return false;
-    const amount = Math.max(500, innerHeight * 0.92);
-    if ([document.documentElement, document.body, document.scrollingElement].includes(container)) {
-      window.scrollBy({ top: amount, behavior: "smooth" });
-    } else {
-      container.scrollBy({ top: amount, behavior: "smooth" });
+    const video = reel.video;
+    const containers = scrollContainers(video);
+    const v = video.getBoundingClientRect();
+    const cx = v.left + v.width / 2, cy = v.top + v.height / 2;
+    let knownFeed = false;
+    let best = null, fallback = null;
+    for (const container of containers) {
+      const extent = container.scrollHeight - container.clientHeight;
+      const remaining = extent - container.scrollTop;
+      const page = container.clientHeight;
+      const stepFloor = Math.max(12, Math.min(v.height, page) * 0.20);
+      const isWindow = container === document.scrollingElement;
+      const avoidWindowFallback = isWindow && knownFeed;
+      if (!isWindow && extent >= stepFloor) knownFeed = true;
+      if (remaining <= 2 || page <= 0) continue;
+      let distance = Infinity;
+      for (const other of container.querySelectorAll("video")) {
+        if (other === video || !other.isConnected) continue;
+        const style = getComputedStyle(other);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const r = other.getBoundingClientRect();
+        if (!r.width || !r.height || r.right <= cx || r.left >= cx) continue;
+        const dy = r.top + r.height / 2 - cy;
+        if (dy > Math.max(12, Math.min(v.height, r.height) * 0.4) &&
+            dy <= page * 1.5 && remaining >= dy * 0.8) distance = Math.min(distance, dy);
+      }
+      if (distance < Infinity) {
+        best = { container, amount: Math.min(remaining, distance) };
+        break;
+      }
+      if (!fallback && remaining >= stepFloor && !avoidWindowFallback) {
+        fallback = { container, amount: Math.min(remaining, page) };
+      }
     }
-    return true;
-  }
-
-  function nextWheel(reel) {
-    const target = findBestScrollContainer(reel) || reel?.video || document.body;
-    target.dispatchEvent(new WheelEvent("wheel", {
-      deltaY: Math.max(700, innerHeight),
-      deltaMode: 0,
-      bubbles: true,
-      cancelable: true,
-      view: window,
-    }));
+    const target = best || fallback;
+    if (!target) return false;
+    target.container.scrollBy({
+      top: target.amount,
+      behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    });
     return true;
   }
 
@@ -984,7 +759,7 @@
   }
 
   function nextByPreloadedUrl(reel) {
-    refreshQueueIfStale();
+    refreshRenderedQueue();
     const current = reel?.code || currentReelCode() || lastActiveCode;
     if (current) markVisitedCode(current);
     const nextCode = pickNextQueuedCode(current);
@@ -992,7 +767,7 @@
       statusText = queueCodes.length ? "No unvisited Reels in queue" : "Queue empty";
       return false;
     }
-    navigateTo(`/reels/${nextCode}/`);
+    navigateTo(queuePaths.get(nextCode));
     return true;
   }
 
@@ -1003,18 +778,15 @@
   }
 
   function navigationMethodsForMode(mode) {
-    if (mode === "url") return ["url", ...(cfg.feedFallback ? ["feed"] : [])];
-    if (mode === "button") return ["button"];
-    if (mode === "feed") return ["feed"];
-    return ["button", "url", "scroll", "keyboard", "wheel", ...(cfg.feedFallback ? ["feed"] : [])];
+    if (mode === "scroll") return ["scroll"];
+    if (mode === "in-page") return ["scroll", "button"];
+    return ["scroll", "button", "url", ...(cfg.feedFallback ? ["feed"] : [])];
   }
 
   function executeNavigationMethod(method, reel) {
-    if (method === "button") return clickExactNextButton();
-    if (method === "url") return nextByPreloadedUrl(reel);
     if (method === "scroll") return nextScroll(reel);
-    if (method === "keyboard") return nextKeyboard();
-    if (method === "wheel") return nextWheel(reel);
+    if (method === "button") return clickExactNextButton(reel);
+    if (method === "url") return nextByPreloadedUrl(reel);
     if (method === "feed") return nextFeedFallback();
     return false;
   }
@@ -1063,6 +835,10 @@
 
   function failNavigation(message) {
     navigation.failure = message;
+    if (navigation.method === "url" && queuePaths.has(navigation.targetCode)) {
+      failedQueueUntil.set(navigation.targetCode, Date.now() + 90000);
+      persistQueueSession();
+    }
     retryAfterAt = Date.now() + Math.max(10000, cfg.cooldownMs);
     recordAction(message, "failed", navigation.method);
     clearNavigationState(message);
@@ -1089,13 +865,19 @@
 
   function runNextNavigationAttempt() {
     const reel = getActiveReel();
+    if (!reel) { failNavigation("No active Reel"); return; }
     while (navigation.index < navigation.methods.length) {
       const method = navigation.methods[navigation.index++];
       navigation.method = method;
       statusText = `next: ${navigation.reason} via ${method}`;
       recordAction(`Trying next via ${method}`, "attempt", method);
       updateUI();
-      const started = executeNavigationMethod(method, reel);
+      let started = false;
+      try { started = executeNavigationMethod(method, reel); }
+      catch (err) {
+        log("Next method unavailable", method, err);
+        if (navigation.state === "loading") { failNavigation("Could not open next Reel"); return; }
+      }
       if (started) {
         if (navigation.state !== "loading") {
           navigation.state = "waiting";
@@ -1104,8 +886,15 @@
         return;
       }
     }
-    failNavigation(cfg.nextMode === "url" && !pickNextQueuedCode(reel?.code)
-      ? (queueCodes.length ? "No unvisited Reels in queue" : "Queue empty") : "Next unavailable");
+    failNavigation("Next Reel unavailable");
+  }
+
+  function differentCard(reel) {
+    if (!reel) return false;
+    // A changed visible media node/URI can precede playback readiness or the route update.
+    return Boolean((navigation.startVideo && navigation.startVideo !== reel.video) ||
+      (navigation.startSrc && reel.src && reel.src !== navigation.startSrc) ||
+      (navigation.startCode && reel.code && reel.code !== navigation.startCode && reel.codeSource === "link"));
   }
 
   function navigationChanged(reel) {
@@ -1116,17 +905,23 @@
     if (navigation.startCode && reel.code && navigation.startCode !== reel.code) return true;
     if (navigation.startCode && reel.code === navigation.startCode) return false;
     if (navigation.startSrc && reel.src && navigation.startSrc !== reel.src) return true;
-    return false;
+    return Boolean(navigation.startVideo && navigation.startVideo !== reel.video && (!navigation.startSrc || !reel.src));
   }
 
   function updateNavigation(reel) {
     if (navigation.state === "watching") return false;
+    const now = Date.now();
+    // Bound the entire transition even if a virtualized feed keeps changing candidates.
+    if (now - navigation.createdAt > 45000) {
+      failNavigation("Next Reel could not be confirmed");
+      return true;
+    }
     if (navigationChanged(reel)) {
       const identity = `${reel.code || reel.id}|${reel.src}`;
       if (navigation.candidateId !== identity) {
         navigation.candidateId = identity;
         navigation.candidateSince = Date.now();
-      } else if (Date.now() - navigation.candidateSince >= NAVIGATION_STABLE_MS) {
+      } else if (now - navigation.candidateSince >= NAVIGATION_STABLE_MS) {
         confirmNavigation(reel);
       }
       return true;
@@ -1138,10 +933,24 @@
       return true;
     }
     if (navigation.state === "waiting" && Date.now() >= navigation.deadline) {
-      const blocked = automationBlockReason(reel, navigation.type);
-      if (blocked || !isReelsPage() || !cfg.enabled) {
-        cancelNavigation(blocked || "Automation stopped");
+      // Once a different card appears do not send another advance, even if its media is slow.
+      if (!reel || differentCard(reel)) {
+        if (!navigation.settleUntil) navigation.settleUntil = now + 6500;
+        if (now < navigation.settleUntil) return true;
+        failNavigation("Next Reel did not become ready");
         return true;
+      }
+      if (!isReelsPage() || document.hidden && (navigation.type === "manual" || cfg.foregroundOnly)) {
+        cancelNavigation("Left active Reels");
+        return true;
+      }
+      if (navigation.type !== "manual") {
+        const disabled = !cfg.enabled || (navigation.type === "end" ? !cfg.nextOnEnd : !cfg.skipLong || isLongSkipExempt(reel));
+        const blocked = disabled ? "Automation changed" : automationBlockReason(reel, navigation.type);
+        if (blocked) {
+          cancelNavigation(blocked);
+          return true;
+        }
       }
       navigation.state = "advancing";
       runNextNavigationAttempt();
@@ -1149,7 +958,7 @@
     return true;
   }
 
-  function requestAdvance(reason, type, manual = false) {
+  function requestAdvance(reason, type, manual = false, expectedReel = null) {
     if ((!manual && !cfg.enabled) || !isReelsPage() || (document.hidden && (manual || cfg.foregroundOnly))) return false;
     if (navigation.state !== "watching") {
       if (manual) {
@@ -1162,8 +971,10 @@
     const now = Date.now();
     if (!manual && (now - lastActionAt < cfg.cooldownMs || now < retryAfterAt)) return false;
     const reel = getActiveReel();
-    if (!reel) return false;
+    if (!reel || (expectedReel && (reel.video !== expectedReel.video ||
+        reel.id !== expectedReel.id || reel.src !== expectedReel.src))) return false;
     if (!manual) {
+      if ((type === "end" && !cfg.nextOnEnd) || (type === "long" && (!cfg.skipLong || isLongSkipExempt(reel)))) return false;
       const blocked = automationBlockReason(reel, type);
       if (blocked) {
         statusText = `paused: ${blocked}`;
@@ -1177,6 +988,7 @@
     navigation.state = "advancing";
     navigation.methods = navigationMethodsForMode(cfg.nextMode);
     navigation.index = 0;
+    navigation.settleUntil = 0;
     navigation.reason = reason;
     navigation.type = type;
     navigation.startId = reel?.id || null;
@@ -1252,9 +1064,11 @@
     videoPlayback.set(video, { mediaKey, interactionUntil: 0, userSeekUntil: 0, pendingEnd: false, pendingLoop: false });
     video.addEventListener("ended", () => {
       const active = getActiveReel();
-      if (!cfg.enabled || !cfg.nextOnEnd || active?.video !== video) return;
+      const playback = videoPlayback.get(video);
+      if (!cfg.enabled || !cfg.nextOnEnd || active?.video !== video || navigation.state !== "watching" ||
+          playback.mediaKey !== `${active.id}|${active.src}` || automationBlockReason(active, "end")) return;
       videoPlayback.get(video).pendingEnd = true;
-      requestAdvance("ended event", "end");
+      requestAdvance("ended event", "end", false, active);
     });
     video.addEventListener("seeking", () => {
       const playback = videoPlayback.get(video);
@@ -1267,6 +1081,9 @@
       }
     });
     video.addEventListener("pause", () => {
+      if (!video.ended && cfg.respectPaused && videoPlayback.get(video).interactionUntil > Date.now()) {
+        Object.assign(videoPlayback.get(video), {pendingEnd: false, pendingLoop: false});
+      }
       if (!video.ended && cfg.respectPaused && videoPlayback.get(video).interactionUntil > Date.now() && navigation.startVideo === video &&
           navigation.type !== "manual" && navigation.state !== "loading") cancelNavigation("Video paused");
     });
@@ -1279,10 +1096,12 @@
           (cfg.foregroundOnly && document.hidden) || (video.currentSrc || video.src || "") !== currentReel.src) return;
       const reelNow = { ...currentReel, currentTime: video.currentTime, duration: Number.isFinite(video.duration) ? video.duration : null };
       const reason = detectVideoEnd(reelNow);
-      if (reason) {
-        videoPlayback.get(video).pendingLoop = true;
-        requestAdvance(reason, "end");
-      }
+      if (!reason) return;
+      const active = getActiveReel();
+      if (active?.video !== video || active.id !== reelNow.id || active.src !== reelNow.src ||
+          automationBlockReason(active, "end")) return;
+      videoPlayback.get(video).pendingLoop = true;
+      requestAdvance(reason, "end", false, active);
     });
   }
 
@@ -1435,7 +1254,7 @@
     }
 
     const endReason = detectVideoEnd(reel);
-    if (endReason) videoPlayback.get(reel.video).pendingLoop = true;
+    if (endReason && !automationBlockReason(reel, "end")) videoPlayback.get(reel.video).pendingLoop = true;
     const playback = videoPlayback.get(reel.video);
     const pendingEnd = cfg.nextOnEnd && (playback.pendingEnd || playback.pendingLoop);
     const blocked = automationBlockReason(reel, pendingEnd ? "end" : "long");
@@ -1451,11 +1270,11 @@
     updateUI();
 
     if (pendingEnd) {
-      requestAdvance(endReason || "completed playback", "end");
+      requestAdvance(endReason || "completed playback", "end", false, reel);
       return;
     }
     if (cfg.skipLong && isLong && reel.currentTime >= cfg.skipAfterSeconds && !isLongSkipExempt(reel)) {
-      requestAdvance(`${reel.duration.toFixed(1)}s > ${cfg.maxSeconds}s`, "long");
+      requestAdvance(`${reel.duration.toFixed(1)}s > ${cfg.maxSeconds}s`, "long", false, reel);
       return;
     }
 
@@ -1471,7 +1290,7 @@
     try {
       tick();
     } catch (err) {
-      console.error("[InstagramReeler] Poll failed", err);
+      console.error("[InstaDoomScroller] Poll failed", err);
       runtimeError = "Automation error";
       if (sessionControl.actions.at(-1)?.message !== "Automation error; see browser console") {
         recordAction("Automation error; see browser console", "failed");
@@ -1649,17 +1468,18 @@
     const field = element("div", "field");
     const group = element("div", "segments");
     group.setAttribute("role", "group");
-    group.setAttribute("aria-label", "Next mode");
+    group.setAttribute("aria-label", "Next Reel method");
+    group.setAttribute("aria-describedby", "ir-mode-help");
+    const help = element("p", "mode-help", NEXT_MODES[cfg.nextMode][1]);
+    help.id = "ir-mode-help";
+    help.setAttribute("aria-live", "polite");
+    ui.modeHelp = help;
     ui.nextModeButtons = new Map();
     for (const mode of PUBLIC_NEXT_MODES) {
-      const button = element("button", "segment", mode.toUpperCase());
+      const [label, description] = NEXT_MODES[mode];
+      const button = element("button", "segment", label);
       button.type = "button";
-      button.title = {
-        url: "Next Reel from the preloaded URL queue",
-        auto: "Verified Next control, then URL queue and fallback methods",
-        button: "Explicit Next Reel control only",
-        feed: "Return to the Reels feed",
-      }[mode];
+      button.title = description;
       button.addEventListener("click", () => {
         cancelNavigation("Navigation mode changed");
         cfg.nextMode = mode;
@@ -1668,7 +1488,7 @@
       ui.nextModeButtons.set(mode, button);
       group.append(button);
     }
-    field.append(element("span", "field-label", "Next mode"), group);
+    field.append(element("span", "field-label", "Next Reel method"), group, help);
     return field;
   }
 
@@ -1680,34 +1500,42 @@
 
   function closePanel() {
     cfg.panelOpen = false;
-    ui.confirmation.hidden = true;
+    dismissConfirmation(false);
     saveCfg();
     ui.pill.focus();
   }
 
-  function requestConfirmation(message, callback, label) {
+  function requestConfirmation(message, callback, label, opener) {
     setText(ui.confirmMessage, message);
     setText(ui.confirmButton.label, label);
     ui.confirmCallback = callback;
+    ui.confirmOpener = opener;
     ui.confirmation.hidden = false;
-    ui.confirmButton.focus();
+    ui.confirmCancel.focus();
+  }
+
+  function dismissConfirmation(restoreFocus = true) {
+    const opener = ui.confirmOpener;
+    ui.confirmation.hidden = true;
+    ui.confirmOpener = null;
+    ui.confirmCallback = null;
+    if (restoreFocus && cfg.panelOpen && opener?.isConnected && !opener.closest("[hidden]")) opener.focus();
   }
 
   function viewState() {
     const reel = currentReel;
-    if (!cfg.enabled) return { kind: "off", label: "Automation off" };
-    if (runtimeError) return { kind: "error", label: runtimeError };
     if (!isReelsPage()) return { kind: "off", label: "Outside Reels" };
+    if (runtimeError) return { kind: "error", label: runtimeError };
+    if (navigation.state !== "watching") return { kind: "busy", label: navigation.state === "loading" ? "Loading next Reel" : "Advancing to next Reel" };
+    if (navigation.failure && Date.now() < retryAfterAt) return { kind: "warning", label: navigation.failure };
+    if (!cfg.enabled) return { kind: "off", label: "Automation off" };
     if (document.hidden && cfg.foregroundOnly) return { kind: "paused", label: "Background tab" };
     if (sessionControl.pausedUntil > Date.now()) return { kind: "paused", label: "Automation paused" };
-    if (navigation.state !== "watching") return { kind: "busy", label: navigation.state === "loading" ? "Loading next Reel" : "Advancing to next Reel" };
     if (!reel) return { kind: "busy", label: "Waiting for video" };
     const blocked = automationBlockReason(reel);
     if (blocked === "Watching in full") return { kind: "protected", label: blocked };
     if (blocked) return { kind: "paused", label: blocked };
-    if (navigation.failure && Date.now() < retryAfterAt) return { kind: "warning", label: navigation.failure };
     if (reel.video.readyState < 3 && !reel.video.ended) return { kind: "busy", label: "Buffering" };
-    if (cfg.nextMode === "url" && !pickNextQueuedCode(reel.code)) return { kind: "warning", label: queueCodes.length ? "Queue exhausted" : "Queue empty" };
     return { kind: "playing", label: reel.video.ended ? "Playback complete" : "Playing" };
   }
 
@@ -1775,7 +1603,7 @@
       }
       .button:hover:not(:disabled) { background: #2c3037; border-color: #6a727f; }
       .button.primary { border-color: #298fcf; background: #197cb8; color: white; }
-      .button.primary:hover:not(:disabled) { background: #218dcc; }
+      .button.primary:hover:not(:disabled) { background: #156fa5; }
       .button[aria-pressed="true"] { border-color: #529d81; background: #233b33; color: #9ce2c6; }
       .button.danger { color: var(--red); }
       .pause-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 8px; }
@@ -1805,7 +1633,8 @@
       .field-label { display: block; margin-bottom: 5px; color: #b1b8c2; font-size: 12px; }
       .number-input, .text-input { width: 100%; min-height: 35px; padding: 6px 8px; border: 1px solid #444b56; border-radius: 5px; background: #111316; color: #f3f4f6; font-size: 13px; }
       .number-input:hover, .text-input:hover { border-color: #68717f; }
-      .segments { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); height: 35px; padding: 3px; border: 1px solid #444b56; border-radius: 6px; background: #111316; }
+      .mode-help { margin: 6px 0 0; color: var(--muted); font-size: 11px; }
+      .segments { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); height: 35px; padding: 3px; border: 1px solid #444b56; border-radius: 6px; background: #111316; }
       .segment { min-width: 0; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 11px; }
       .segment[aria-pressed="true"] { background: #363c46; color: white; }
       .advanced { padding: 0 14px; border-top: 1px solid #2c3037; }
@@ -1863,34 +1692,35 @@
     style.textContent = uiStyles();
     const pill = element("button", "pill");
     pill.type = "button";
-    pill.setAttribute("aria-label", "InstagramReeler settings");
+    pill.setAttribute("aria-label", "InstaDoomScroller settings");
     pill.setAttribute("aria-controls", "ir-panel");
     const pillMode = element("span", "pill-mode");
     const pillProgress = element("span", "pill-progress");
     const pillWatched = element("span");
     const count = element("span", "pill-count");
     count.append(icon("check"), pillWatched);
-    pill.append(element("span", "dot"), element("span", "pill-brand", "IG"), pillMode,
+    pill.append(element("span", "dot"), element("span", "pill-brand", "ID"), pillMode,
       element("span", "separator"), pillProgress, element("span", "separator"), count);
     pill.addEventListener("click", () => {
       cfg.panelOpen = !cfg.panelOpen;
-      if (!cfg.panelOpen) ui.confirmation.hidden = true;
+      if (!cfg.panelOpen) dismissConfirmation(false);
       saveCfg();
     });
     const panel = element("div", "panel");
     panel.id = "ir-panel";
     panel.setAttribute("role", "region");
-    panel.setAttribute("aria-label", "InstagramReeler");
+    panel.setAttribute("aria-label", "InstaDoomScroller");
     const close = makeButton("Close settings", "close", "icon-button");
     close.label.hidden = true;
     close.setAttribute("aria-label", "Close settings");
     close.addEventListener("click", closePanel);
     const header = element("header", "header");
-    header.append(element("span", "brand-mark", "IR"), element("span", "brand-name", "InstagramReeler"),
+    header.append(element("span", "brand-mark", "ID"), element("span", "brand-name", "InstaDoomScroller"),
       makeToggle("On", "enabled", true), close);
     const statusBlock = element("div", "status");
     const statusLine = element("div", "status-line");
     const status = element("span", "status-name");
+    status.setAttribute("role", "status");
     const statusTime = element("span", "status-time");
     const statusDetail = element("div", "status-detail");
     statusLine.append(element("span", "dot"), status, statusTime);
@@ -1904,7 +1734,7 @@
     const next = makeButton("Next now", "next", "primary");
     next.addEventListener("click", () => requestAdvance("manual", "manual", true));
     const protect = makeButton("Watch in full", "shield");
-    protect.title = "Keep this Reel until it ends, regardless of the duration limit";
+    protect.title = "Don’t skip this Reel for its length. Next when finished still applies.";
     protect.addEventListener("click", toggleProtection);
     const mainActions = element("div", "action-grid");
     mainActions.append(next, protect);
@@ -1938,7 +1768,7 @@
       button.setAttribute("aria-controls", "ir-view-" + name);
       button.addEventListener("click", () => {
         cfg.panelTab = name;
-        ui.confirmation.hidden = true;
+        dismissConfirmation(false);
         saveCfg();
       });
       button.addEventListener("keydown", event => {
@@ -1976,8 +1806,8 @@
         makeToggle("Respect paused videos", "respectPaused"),
         makeToggle("Pause while typing or in dialogs", "pauseOnDialogs"),
         makeToggle("Count playing time only", "countOnlyPlaying"),
-        makeToggle("Feed fallback", "feedFallback"),
-        makeToggle("Replace history", "urlReplaceHistory"),
+        makeToggle("Allow reopening the Reels feed as a last resort", "feedFallback"),
+        makeToggle("Replace history on URL fallback", "urlReplaceHistory"),
         makeToggle("Debug logging", "debug")));
     const statsTable = element("table", "stats-table");
     const thead = element("thead");
@@ -2003,7 +1833,7 @@
     }
     statsTable.append(thead, tbody);
     const reset = makeButton("Reset statistics", "reset", "danger");
-    reset.addEventListener("click", () => requestConfirmation("Reset lifetime and session statistics?", resetStats, "Reset"));
+    reset.addEventListener("click", event => requestConfirmation("Reset lifetime and session statistics?", resetStats, "Reset", event.currentTarget));
     const resetRow = element("div", "section-action");
     resetRow.append(reset);
     ui.views.get("statistics").append(makeSection("Viewing totals", statsTable, resetRow));
@@ -2019,14 +1849,14 @@
     const refresh = makeButton("Refresh queue", "refresh");
     refresh.addEventListener("click", () => {
       const before = queueCodes.length;
-      extractPreloadedReelCodes(true);
+      refreshRenderedQueue();
       recordAction("Queue refreshed; " + Math.max(0, queueCodes.length - before) + " new Reels");
       retryAfterAt = 0;
       navigation.failure = null;
       updateUI();
     });
     const clear = makeButton("Clear queue", "trash", "danger");
-    clear.addEventListener("click", () => requestConfirmation("Clear this tab's queue and visited history?", clearQueueSession, "Clear"));
+    clear.addEventListener("click", event => requestConfirmation("Clear this tab's queue and visited history?", clearQueueSession, "Clear", event.currentTarget));
     const queueActions = element("div", "queue-actions");
     queueActions.append(refresh, clear);
     diagnostics.append(queueActions);
@@ -2038,12 +1868,11 @@
     confirmation.setAttribute("aria-label", "Confirm action");
     const confirmMessage = element("div");
     const cancel = makeButton("Cancel", "close");
-    cancel.addEventListener("click", () => { confirmation.hidden = true; });
+    cancel.addEventListener("click", () => dismissConfirmation());
     const confirmButton = makeButton("Confirm", "check", "danger");
     confirmButton.addEventListener("click", () => {
       const callback = ui.confirmCallback;
-      confirmation.hidden = true;
-      ui.confirmCallback = null;
+      dismissConfirmation();
       callback?.();
     });
     const confirmActions = element("div", "confirm-actions");
@@ -2058,7 +1887,7 @@
     document.documentElement.append(root);
     Object.assign(ui, {
       root, shadow, pill, panel, pillMode, pillProgress, pillWatched, statusBlock, status, statusTime, statusDetail,
-      progress, progressFill, next, protect, pause, pauseSelect, confirmation, confirmMessage, confirmButton,
+      progress, progressFill, next, protect, pause, pauseSelect, confirmation, confirmMessage, confirmButton, confirmCancel: cancel,
       activity, activityRevision: -1, queueSummary, sessionSummary,
     });
     updateUI();
@@ -2084,13 +1913,18 @@
 
   function updateUI() {
     if (!ui.root) return;
+    ui.root.style.display = isReelsPage() ? "" : "none";
     const reel = currentReel;
     const state = viewState();
     const timedPause = sessionControl.pausedUntil > Date.now();
     const pauseLeft = fmtTime(Math.max(0, sessionControl.pausedUntil - Date.now()));
     const progressText = reel ? Math.floor(reel.video.currentTime) + "/" + (Number.isFinite(reel.video.duration) ? Math.ceil(reel.video.duration) : "?") + "s" : "--";
-    setText(ui.pillMode, cfg.enabled ? cfg.nextMode : "off");
-    setText(ui.pillProgress, !cfg.enabled ? "Off" : timedPause ? pauseLeft : state.kind === "paused" ? "Paused" : progressText);
+    const mode = NEXT_MODES[cfg.nextMode][0];
+    const warning = state.kind === "warning" || state.kind === "error";
+    setText(ui.pillMode, cfg.enabled ? mode : "off");
+    setText(ui.pillProgress, warning ? (state.kind === "error" ? "Script error" : "Next failed") :
+      state.kind === "busy" && navigation.state !== "watching" ? "Advancing…" :
+      !cfg.enabled ? "Off" : timedPause ? pauseLeft : state.kind === "paused" ? "Paused" : progressText);
     setText(ui.pillWatched, stats.videosWatched);
     ui.pill.dataset.state = state.kind;
     ui.statusBlock.dataset.state = state.kind;
@@ -2101,8 +1935,10 @@
     setText(ui.enabledLabel, cfg.enabled ? "On" : "Off");
     setText(ui.status, state.label);
     setText(ui.statusTime, reel ? progressText.replace("/", " / ") : "");
-    setText(ui.statusDetail, timedPause ? "Resumes in " + pauseLeft :
-      (reel?.owner ? "@" + reel.owner + " · " : "") + "Limit " + cfg.maxSeconds + "s · " + cfg.nextMode.toUpperCase());
+    setText(ui.statusDetail, warning ? "Scroll down manually, or try Next now again." :
+      timedPause ? "Resumes in " + pauseLeft :
+      (reel?.owner ? "@" + reel.owner + " · " : "") + "Limit " + cfg.maxSeconds + "s · " + mode);
+    setText(ui.modeHelp, NEXT_MODES[cfg.nextMode][1]);
     const ratio = reel && Number.isFinite(reel.video.duration) && reel.video.duration > 0 ? Math.min(1, reel.video.currentTime / reel.video.duration) : 0;
     ui.progressFill.style.width = (ratio * 100).toFixed(1) + "%";
     ui.progress.setAttribute("aria-valuemin", "0");
@@ -2155,11 +1991,12 @@
   }
 
   function handleHotkey(event) {
+    if (!isReelsPage()) return;
     const originalTarget = event.composedPath?.()[0] || event.target;
     if (event.key === "Escape" && ui.shadow?.contains(originalTarget)) {
       event.preventDefault();
       event.stopPropagation();
-      if (!ui.confirmation.hidden) ui.confirmation.hidden = true;
+      if (!ui.confirmation.hidden) dismissConfirmation();
       else closePanel();
       return;
     }
@@ -2176,11 +2013,11 @@
     } else if (key === "n") {
       requestAdvance("hotkey", "manual", true);
     } else if (key === "q") {
-      extractPreloadedReelCodes(true);
+      refreshRenderedQueue();
       recordAction("Queue refreshed from keyboard");
       statusText = `queue: ${queueCodes.length}`;
       updateUI();
-      console.log(`[InstagramReeler v${VERSION}] queue`, [...queueCodes], {
+      console.log(`[InstaDoomScroller v${VERSION}] queue`, [...queueCodes], {
         current: currentReelCode() || lastActiveCode,
         next: pickNextQueuedCode(currentReelCode() || lastActiveCode),
         visited: [...visitedOrder],
@@ -2192,7 +2029,7 @@
     if (appStarted) return;
     appStarted = true;
     buildUI();
-    extractPreloadedReelCodes();
+    if (isReelsPage()) refreshRenderedQueue();
     statusText = `ready · queue ${queueCodes.length}`;
     updateUI();
     schedulePoll(true);
@@ -2200,7 +2037,6 @@
 
   restoreQueueSession();
   restorePendingNavigation();
-  installNetworkQueueHarvesting();
   window.addEventListener("keydown", handleHotkey, true);
   window.addEventListener("pointerdown", notePlaybackInteraction, true);
   window.addEventListener("pointerup", notePlaybackInteraction, true);
@@ -2210,15 +2046,25 @@
     activeTracker.wasCounting = false;
     resetEndProbe();
     if (document.hidden) {
-      cancelInspections();
       if (navigation.state !== "loading") cancelNavigation("Background tab");
       saveStats(true);
     }
     if (appStarted) schedulePoll(true);
     updateUI();
   });
+  window.addEventListener("storage", event => {
+    if (event.key !== STATS_KEY || !event.newValue) return;
+    try {
+      // Read the latest snapshot, not an already-superseded queued event.
+      const latest = normalizeStats(readJson("localStorage", STATS_KEY, savedStats));
+      if (latest.resetAt === savedStats.resetAt) {
+        for (const key of countedKeys) stats[key] = latest[key] + Math.max(0, stats[key] - savedStats[key]);
+      } else stats = { ...latest };
+      savedStats = { ...latest };
+      updateUI();
+    } catch (err) { log("Could not synchronize viewing totals", err); }
+  });
   window.addEventListener("pagehide", () => {
-    cancelInspections();
     persistQueueSession();
     persistControls();
     saveStats(true);
