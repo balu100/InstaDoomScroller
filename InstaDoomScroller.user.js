@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.2
+// @version      12.0.3
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.2";
+  const VERSION = "12.0.3";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -130,6 +130,8 @@
   let actionsRevision = 0;
   let retryAfterAt = 0;
   let runtimeError = null;
+  let adProbe = { method: "None", video: null, identity: "", until: 0, result: null };
+  const detachedBadgeOwners = new WeakMap();
   const sessionControl = readJson("sessionStorage", CONTROL_SESSION_KEY, {
     pausedUntil: 0, protectedId: null, lastActionAt: 0, actions: [],
   });
@@ -736,7 +738,7 @@
     return false;
   }
 
-  function sponsoredLabel(reel) {
+  function localSponsoredLabel(reel) {
     if (!reel?.video || !(reel.visibility?.ratio >= 0.50)) return null;
     const video = reel.video, v = video.getBoundingClientRect();
     for (let scope = video.parentElement, depth = 0; scope && depth < 8; scope = scope.parentElement, depth++) {
@@ -771,22 +773,174 @@
           Boolean(label.closest('[data-testid="ad-label"], [data-testid="sponsored-label"], [data-testid="sponsored-badge"]'));
         // Generic "Ad" could be a caption that happens to say just that.
         // Require independent badge semantics or a separate CTA in its pane.
-        if (strong || !SHORT_AD_LABELS.has(text) || distinctAdAction(label, pane, scope)) return { text, pane };
+        if (strong || !SHORT_AD_LABELS.has(text) || distinctAdAction(label, pane, scope)) return { text, pane, method: "Card badge" };
       }
     }
     return null;
+  }
+
+  const SIDE_PANE_BOUNDARY = 'body, html, main, [role="main"], [role="feed"], [role="list"], [role="dialog"], nav, header';
+  const CTA_CONTROL_SELECTOR = 'button, a[href], [role="button"], [role="link"], [tabindex]';
+
+  function screenAdText(node) {
+    const host = node.parentElement;
+    if (!host || !host.isConnected || host.closest('script, style, noscript, template') ||
+        host.closest(AD_EXCLUDED_REGION) || host.closest('[aria-label*="comments" i]') ||
+        labelText(host.textContent) !== labelText(node.nodeValue)) return null;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const rect = range.getBoundingClientRect();
+    if (rect.left < 0 || rect.top < 0 || rect.right > innerWidth || rect.bottom > innerHeight ||
+        rect.width < 5 || rect.height < 6 || rect.height > 55) return null;
+    if (!visibleAdText(host, host)) return null;
+    // A clipped caption portaled into the page can still have off-pane text
+    // coordinates. Require the glyph center to actually be hit-test visible.
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return hit && (host.contains(hit) || hit.contains(host)) ? { host, rect } : null;
+  }
+
+  function sideForText(text, videoRect) {
+    const r = text.rect;
+    const gap = Math.min(440, Math.max(100, innerWidth * 0.33));
+    if (r.right <= videoRect.left - 6 && videoRect.left - r.right <= gap) return "left";
+    if (r.left >= videoRect.right + 6 && r.left - videoRect.right <= gap) return "right";
+    return null;
+  }
+
+  function adSideAlignment(badge, action, videoRect) {
+    const side = sideForText(badge, videoRect);
+    if (!side || sideForText(action, videoRect) !== side) return null;
+    const b = badge.rect, a = action.rect;
+    if (b.top < videoRect.top + videoRect.height * 0.52 ||
+        b.bottom > videoRect.bottom + Math.min(92, videoRect.height * 0.12) ||
+        a.top < videoRect.top + videoRect.height * 0.30 ||
+        b.top - a.bottom < 8 ||
+        b.top - a.bottom > Math.min(330, videoRect.height * 0.50) ||
+        Math.min(Math.abs(b.left - a.left), Math.abs(b.right - a.right)) > 76) return null;
+    return side;
+  }
+
+  function commonMetadataPane(badge, action, video, side, videoRect, activeCode) {
+    let pane = badge.host.parentElement;
+    for (let depth = 0; pane && depth < 9; depth++, pane = pane.parentElement) {
+      if (pane.matches(SIDE_PANE_BOUNDARY) || pane.contains(video)) return null;
+      if (!pane.contains(action.host)) continue;
+      const article = pane.closest('article, [role="article"]');
+      if (pane.querySelector("video") || (article?.querySelector("video") && !article.contains(video)) ||
+          pane.closest('[aria-label*="comments" i]')) return null;
+      const scopeBox = pane.getBoundingClientRect();
+      if (scopeBox.width) {
+        if (scopeBox.width > Math.max(460, innerWidth * 0.48) ||
+            (side === "left" ? videoRect.left - scopeBox.right : scopeBox.left - videoRect.right) > 105) return null;
+      } else if (getComputedStyle(pane).display !== "contents") return null;
+      // Guard broad, detached rails that happen to carry both words. A real
+      // pane pairs a small metadata subtree, not a document-wide search hit.
+      if (pane.querySelectorAll("*").length > 160) return null;
+      for (const link of pane.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"]')) {
+        const linkedCode = reelCodeFromUrlLike(link.href);
+        if (linkedCode && linkedCode !== activeCode) return null;
+      }
+      return pane;
+    }
+    return null;
+  }
+
+  function visibleActionControl(action, pane) {
+    for (let el = action.host, depth = 0; el && el !== pane && depth < 6; el = el.parentElement, depth++) {
+      if (el.matches(CTA_CONTROL_SELECTOR) && (el.getAttribute("tabindex") !== "-1" ||
+          el.matches('button, a[href], [role="button"], [role="link"]')) &&
+          !el.disabled && el.getAttribute("aria-disabled") !== "true") return true;
+      // Some rendered controls are plain React divs; for those require the
+      // visible characteristics of a clickable, separately styled action.
+      const style = getComputedStyle(el), r = el.getBoundingClientRect();
+      const fill = style.backgroundColor;
+      const painted = fill && fill !== "transparent" && !/^rgba\([^)]*,\s*0(?:\.0+)?\)$/u.test(fill);
+      if (style.cursor === "pointer" && r.width >= Math.max(70, action.rect.width + 12) &&
+          r.height >= Math.max(24, action.rect.height + 5) && r.width < innerWidth * 0.62 &&
+          (painted || parseFloat(style.borderTopWidth) > 0)) return true;
+    }
+    return false;
+  }
+
+  function sidePaneAdLabel(reel) {
+    const video = reel?.video;
+    if (!isReelsPage() || !video || !(reel.visibility?.ratio >= 0.64) ||
+        !document.body || !document.createTreeWalker || document.hidden) return null;
+    const videoRect = video.getBoundingClientRect();
+    if (videoRect.height < 250 || videoRect.width > videoRect.height * 1.28) return null;
+    const text = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const badges = [], actions = [];
+    for (let node = text.nextNode(), n = 0; node && n < 18000; node = text.nextNode(), n++) {
+      if (node.nodeValue.length > 65) continue;
+      const value = labelText(node.nodeValue);
+      if (!AD_LABELS.has(value) && !AD_ACTIONS.has(value)) continue;
+      const item = screenAdText(node);
+      if (!item || !sideForText(item, videoRect)) continue;
+      if (AD_LABELS.has(value)) {
+        if (!item.host.closest(AD_CONTROL_SELECTOR)) badges.push({ ...item, value });
+      } else actions.push(item);
+      if (badges.length > 10 || actions.length > 10) return null;
+    }
+
+    const qualifyingPanes = new Map();
+    const competingVideos = [...document.querySelectorAll("video")]
+      .filter(el => el !== video)
+      .map(el => rectVisibility(el)).filter(item => item && item.ratio >= 0.30);
+    for (const badge of badges) {
+      for (const action of actions) {
+        const side = adSideAlignment(badge, action, videoRect);
+        if (!side || competingVideos.some(other => adSideAlignment(badge, action, other.rect))) continue;
+        const pane = commonMetadataPane(badge, action, video, side, videoRect, reel.code || currentReelCode());
+        if (!pane || !visibleActionControl(action, pane)) continue;
+        qualifyingPanes.set(pane, { text: badge.value, pane, badge: badge.host, action: action.host, method: "Side badge + CTA" });
+        if (qualifyingPanes.size > 1) return null;
+      }
+    }
+    return qualifyingPanes.values().next().value || null;
+  }
+
+  function sponsoredLabel(reel) {
+    const found = localSponsoredLabel(reel);
+    if (found) {
+      adProbe.method = found.method;
+      return found;
+    }
+    if (!reel?.video) return null;
+    const now = Date.now(), identity = `${reel.id}|${reel.src}`;
+    if (adProbe.video === reel.video && adProbe.identity === identity && adProbe.until > now &&
+        (!adProbe.result || (adProbe.result.pane.isConnected && adProbe.result.badge.isConnected && adProbe.result.action.isConnected))) {
+      adProbe.method = adProbe.result?.method || "None";
+      return adProbe.result;
+    }
+    // A portal can stay mounted after the feed moves. A disclosure that
+    // identified one media card must never be reassigned to the next card just
+    // because it occupies the same screen coordinates.
+    let result = sidePaneAdLabel(reel);
+    if (result) {
+      const owner = detachedBadgeOwners.get(result.badge);
+      if ((owner && (owner.video !== reel.video || owner.identity !== identity)) ||
+          (!owner && navigation.state !== "watching" && navigation.startVideo !== reel.video)) result = null;
+      else if (!owner) detachedBadgeOwners.set(result.badge, { video: reel.video, identity });
+    }
+    adProbe = { method: result?.method || "None", video: reel.video, identity, until: now + 240, result };
+    return result;
   }
 
   function clickExactNextButton(reel) {
     const scope = reel?.video.closest('[role="dialog"], main, [role="main"]') ||
       document.querySelector('main, [role="main"]') || document.body;
     if (!scope) return false;
-    const explicit = /^(?:(?:go|scroll|move)\s+(?:to\s+)?(?:the\s+)?)?(?:next\s+(?:reel|video)|következő\s+(?:reel|videó))$/i;
+    const explicit = /^(?:(?:go|scroll|move|navigate)\s+(?:to\s+)?(?:the\s+)?)?(?:next\s+(?:reel|video)|következő\s+(?:reel|videó))$/i;
     const generic = /^(?:next|down|scroll down|következő|lefelé)$/i;
     const area = reel.video.getBoundingClientRect();
     let localButton = null;
     const adPane = sponsoredLabel(reel)?.pane;
-    for (const el of scope.querySelectorAll('button, [role="button"]')) {
+    const buttons = new Set(scope.querySelectorAll('button, [role="button"]'));
+    // Instagram can mount the dedicated navigation toolbar beside the feed.
+    for (const toolbar of document.querySelectorAll('[role="toolbar"][aria-label="Reels navigation controls" i]')) {
+      for (const el of toolbar.querySelectorAll('button, [role="button"]')) buttons.add(el);
+    }
+    for (const el of buttons) {
       if (adPane?.contains(el) || el.disabled || el.closest('[aria-disabled="true"], [aria-hidden="true"], [inert], [role="menu"], nav') ||
           !elementIsVisible(el) || (el.closest('[role="dialog"]') && !el.closest('[role="dialog"]').contains(reel.video))) continue;
       const card = el.closest('article, [role="article"]');
@@ -1362,9 +1516,12 @@
     } else if (event.type === "click") {
       const button = event.composedPath()[0].closest?.('button, [role="button"]');
       const icon = button?.querySelector("svg[aria-label], svg title");
-      if (!button) return;
+      if (!button || sponsoredLabel(currentReel)?.pane.contains(button)) return;
+      const originatedInReels = button.closest('[role="toolbar"][aria-label="Reels navigation controls" i]') ||
+        button.closest('main, [role="main"], [role="dialog"]')?.contains(currentReel?.video);
+      if (!originatedInReels) return;
       const labels = [button.getAttribute("aria-label"), button.title, icon?.getAttribute("aria-label"), icon?.textContent];
-      if (labels.some(label => /^(?:previous\s+(?:reel|video)|előző\s+(?:reel|videó))$/i.test(label?.trim() || ""))) {
+      if (labels.some(label => /^(?:(?:navigate\s+to\s+)?previous\s+(?:reel|video)|előző\s+(?:reel|videó))$/i.test(label?.trim() || ""))) {
         recordManualNavigation(event, true);
       }
     }
@@ -2254,7 +2411,7 @@
     ui.views.get("statistics").append(makeSection("Viewing totals", statsTable, resetRow));
     ui.diagnosticValues = new Map();
     const diagnostics = makeSection("Current session");
-    for (const [key, label] of [["version", "Version"], ["state", "Navigation"], ["code", "Active Reel"], ["queue", "Queue"], ["nextCode", "Next Reel"]]) {
+    for (const [key, label] of [["version", "Version"], ["state", "Navigation"], ["code", "Active Reel"], ["queue", "Queue"], ["nextCode", "Next Reel"], ["adDetection", "Ad detection"]]) {
       const row = element("div", "diagnostic-row");
       const value = element("span", "diagnostic-value");
       row.append(element("span", "diagnostic-key", label), value);
@@ -2398,7 +2555,8 @@
     }
     if (cfg.panelTab === "diagnostics") {
       const values = { version: VERSION, state: navigation.state, code: reel?.code || "Not available",
-        queue: queueCodes.length + " total · " + visitedCodes.size + " visited", nextCode: pickNextQueuedCode(reel?.code) || "None" };
+        queue: queueCodes.length + " total · " + visitedCodes.size + " visited", nextCode: pickNextQueuedCode(reel?.code) || "None",
+        adDetection: !cfg.skipAds ? "Disabled" : adProbe.method === "None" ? "No confirmed badge" : adProbe.method };
       for (const [key, node] of ui.diagnosticValues) setText(node, values[key]);
       drawActivity();
     }

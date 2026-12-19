@@ -348,3 +348,86 @@ test('ads: a forced ad without its own Reel link never guesses an URL or clicks 
  assert.equal(await page.locator('.pill-progress').textContent(),'Next failed','reel was detected but correctly had no safe way to advance');
 });
 
+
+function desktopReelsMarkup(kind,routeCode) {
+ const ordered=[routeCode,...adCodes.filter(k=>k!==routeCode)].slice(0,kind==='toolbar'?1:3);
+ const portal=['portal','plain-cta','rail','wrong-lane','split','organic','ambiguous','other-post'].includes(kind);
+ const cta='<div class="desktop-cta"'+(kind==='plain-cta'?'':' role="button" aria-label="Book now"')+'><span>Book now</span></div>';
+ const account='<div class="creator-block"><a href="/exampleairline/">exampleairline</a> <span>Follow</span></div>';
+ const copy='<div class="caption-copy">Book your next flight with Example Airlines.</div>';
+ const badge=kind==='organic'?'<p class="desktop-badge" data-caption>Ad</p>':'<div class="desktop-badge"><span dir="auto" style="--x---base-line-clamp-line-height:16px;--x-lineHeight:16px">Ad</span></div>';
+ const targetLink=kind==='other-post'?'<a class="post-identity" href="/reel/'+ordered[1]+'/">View this Reel</a>':'';
+ let pane='<div class="desktop-pane">'+cta+account+copy+badge+targetLink+'</div>';
+ if(kind==='rail')pane='<nav class="ad-rail" aria-label="Suggestions">'+pane+'</nav>';
+ if(kind==='split')pane='<div class="portal-half action-half">'+cta+account+'</div><div class="portal-half badge-half">'+copy+badge+'</div>';
+ const cards=ordered.map((code,index)=>{
+  const movie='<a class="media-anchor" href="/reel/'+code+'/"><video></video></a>';
+  const shells=kind==='deep'?'<div class="frame-stack">'.repeat(10)+movie+'</div>'.repeat(10):movie;
+  return '<div class="desktop-card" data-code="'+code+'">'+shells+(!portal&&kind!=='adjacent'&&index===0?pane:'')+
+    (kind==='adjacent'&&index===1?pane:'')+'</div>';
+ }).join('');
+ const portalHtml=portal?'<div id="overlay-host" class="'+kind+'">'+pane+'</div>':'';
+ const sideMovie=kind==='ambiguous'?'<div class="second-surface"><a href="/reel/'+ordered[1]+'/"><video></video></a></div>':'';
+ const script=String.raw`window.nativeClicks=0;window.adCtaClicks=0;window.scrollCalls=[];window.media=new Map();
+ const deck=document.querySelector('#deck');
+ const scrollBy=deck.scrollBy.bind(deck);
+ deck.scrollBy=(...args)=>{window.scrollCalls.push(deck.scrollTop);return scrollBy(...args)};
+ for(const v of document.querySelectorAll('video')){
+  const host=v.closest('.desktop-card'),m={ended:false,paused:false,duration:33,currentTime:5,readyState:4,currentSrc:'https://media.invalid/'+(host?.dataset.code||'rail')+'.mp4',seeking:false};
+  media.set(v,m);for(const n of Object.keys(m))Object.defineProperty(v,n,{configurable:true,get(){return m[n]}});
+ }
+ const overlay=document.querySelector('#overlay-host');
+ function watchCta(){for(const b of document.querySelectorAll('.desktop-cta'))b.onclick=()=>window.adCtaClicks++;}
+ if(overlay?.classList.contains('portal')){
+  overlay.remove();
+  setTimeout(()=>{document.body.append(overlay);watchCta()},650);
+ }else watchCta();
+ const nativeNext=document.querySelector("#desktop-native");
+ if(nativeNext)nativeNext.onclick=()=>{window.nativeClicks++;const card=document.querySelector(".desktop-card"),a=card.querySelector(".media-anchor"),v=a.querySelector("video");a.href="/reel/BBB00000002/";card.dataset.code="BBB00000002";media.get(v).currentSrc="https://media.invalid/BBB00000002.mp4";card.querySelector(".desktop-pane").remove()};`;
+ return '<!doctype html><meta charset="UTF-8"><style>*{box-sizing:border-box}html,body{margin:0;background:#111;color:#fff;overflow:hidden;font:14px/1.35 Arial,sans-serif}main{width:1250px;height:908px}#deck{width:1250px;height:908px;overflow-y:auto;scroll-snap-type:y mandatory}.desktop-card{position:relative;width:1250px;height:908px;scroll-snap-align:start}.media-anchor{display:block;position:absolute;left:371px;top:7px;width:497px;height:892px}.media-anchor video{display:block;width:100%;height:100%;background:#272934}.desktop-pane,.portal-half{position:absolute;left:65px;bottom:0;width:280px;height:230px}.desktop-cta{position:absolute;top:20px;left:0;padding:8px 18px;background:#224584;border-radius:4px;cursor:pointer}.creator-block{position:absolute;top:102px;left:0;display:flex;gap:12px}.creator-block a,.post-identity{color:white}.caption-copy{position:absolute;top:147px;left:0}.desktop-badge{display:block;position:absolute;top:203px;left:0;width:100%;margin:0;font-size:12px}.post-identity{position:absolute;top:130px;left:0}#overlay-host{position:fixed;inset:0;pointer-events:none}#overlay-host .desktop-pane,#overlay-host .portal-half{pointer-events:auto}.wrong-lane .desktop-pane{left:1295px;width:240px}.portal-half{height:94px}.action-half{bottom:134px}.badge-half{bottom:0}.action-half .creator-block{top:68px}.badge-half .caption-copy{top:20px}.badge-half .desktop-badge{top:67px}.second-surface{position:fixed;left:420px;top:12px;width:290px;height:879px;pointer-events:none}.second-surface video{width:100%;height:100%;background:#494850}</style><main><div id="deck">'+cards+'</div></main>'+(kind==='toolbar'?'<div role="toolbar" aria-label="Reels navigation controls"><button id="desktop-native" aria-label="Navigate to next Reel" style="position:fixed;left:941px;top:445px;width:42px;height:42px">↓</button></div>':'')+sideMovie+portalHtml+'<script>'+script+'</script>';
+}
+function runDesktopAd(t,kind,settings={}) {
+ return run(t,{fixture:code=>desktopReelsMarkup(kind,code),settings:{skipLong:false,nextOnEnd:false,nextMode:'scroll',...settings},viewport:{width:1563,height:908}});
+}
+async function waitForDesktopCard(page,index,timeout=4200) {
+ await page.waitForFunction(i=>Math.abs(document.querySelector('#deck').scrollTop-i*908)<3,index,{timeout});
+}
+async function assertDesktopCardStable(page,index,ms) {
+ const samples=await page.evaluate(ms=>new Promise(resolve=>{
+  const deck=document.querySelector('#deck'),start=performance.now(),positions=[];
+  function frame(){positions.push(deck.scrollTop);if(performance.now()-start<ms)requestAnimationFrame(frame);else resolve(positions)}
+  requestAnimationFrame(frame);
+ }),ms);
+ assert.ok(samples.length>4,'must sample scrolling while page is foreground');
+ assert.ok(samples.every(x=>Math.abs(x-index*908)<4),`must stay on desktop card ${index+1}; scroll range ${Math.min(...samples)}–${Math.max(...samples)}`);
+}
+for(const [kind,description] of [
+ ['deep','ten nested wrappers in a non-article card'],
+ ['portal','a late-mounted caption pane outside the feed subtree'],
+ ['plain-cta','a detached visible Book now control with no ARIA role'],
+])test('desktop ads: desktop-sized screenshot geometry with '+description,async t=>{
+ const {page,docs}=await runDesktopAd(t,kind);
+ await waitForDesktopCard(page,1);await assertDesktopCardStable(page,1,950);await assertAdSurface(page,docs,1);
+});
+for(const [kind,description] of [
+ ['rail','unrelated suggestions rail'],
+ ['wrong-lane','right sidebar far beyond the active video'],
+ ['split','CTA and badge in different panes'],
+ ['organic','organic caption with a lone Ad word plus a legitimate CTA'],
+ ['ambiguous','second visibly aligned video with no badge-to-video association'],
+ ['other-post','detached pane with a canonical link to another Reel'],
+ ['adjacent','offscreen next card carrying its own badge'],
+])test('desktop ads: do not skip a regular Reel on '+description,async t=>{
+ const {page,docs}=await runDesktopAd(t,kind);
+ await assertDesktopCardStable(page,0,1200);await assertAdSurface(page,docs,0);
+});
+
+test('desktop ads: when scrolling is unavailable, real Navigate to next Reel toolbar label works without a page load',async t=>{
+ const {page,docs}=await runDesktopAd(t,'toolbar',{nextMode:'auto'});
+ await page.waitForFunction(()=>window.nativeClicks===1,{},{timeout:4200});
+ await page.waitForFunction(()=>JSON.parse(localStorage.getItem('igReelsAutoNext.v8.stats')||'{}').skippedAds===1,{},{timeout:3300});
+ await assertDesktopCardStable(page,0,800);
+ const seen=await page.evaluate(()=>({clicks:window.nativeClicks,cta:window.adCtaClicks,scroll:window.scrollCalls.length,code:document.querySelector('.desktop-card').dataset.code}));
+ assert.deepEqual(seen,{clicks:1,cta:0,scroll:0,code:following});assert.equal(docs.length,1);
+});
+
