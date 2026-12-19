@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         InstaDoomScroller
 // @namespace    https://github.com/balu100/InstaDoomScroller
-// @version      12.0.7
+// @version      12.0.8
 // @description  Scroll to the next Instagram Reel automatically, skip long videos, and track your watch time.
 // @match        https://www.instagram.com/*
 // @homepageURL  https://github.com/balu100/InstaDoomScroller
@@ -21,7 +21,7 @@
   if (window.top !== window.self || window[instance]) return;
   window[instance] = true;
 
-  const VERSION = "12.0.7";
+  const VERSION = "12.0.8";
   // Keep the legacy keys so existing installations retain their settings/stats.
   const CFG_KEY = "igReelsAutoNext.v8.config";
   const STATS_KEY = "igReelsAutoNext.v8.stats";
@@ -1280,6 +1280,95 @@
     return qualifyingPanes.values().next().value || null;
   }
 
+  function compactPresentationButton(row) {
+    return row?.matches('div[role="presentation"]') && row.children.length === 1 &&
+      row.firstElementChild.matches('div[role="button"][tabindex="0"]:not([aria-disabled="true"])');
+  }
+
+  function compactDisclosureLeaf(label, boundary) {
+    if (label.children.length || label.closest(AD_EXCLUDED_REGION)) return false;
+    for (let el = label; el && el !== boundary; el = el.parentElement) {
+      const css = getComputedStyle(el);
+      if (el.hidden || css.display === "none" || css.visibility !== "visible" || Number(css.opacity) === 0) return false;
+    }
+    // A disclosure can be clipped by the compact caption viewport, but must
+    // be a rendered row, not a dormant/template copy or hidden caption text.
+    const r = label.getBoundingClientRect();
+    return r.width >= 5 && r.height >= 6 && r.height <= 55;
+  }
+
+  function compactFooterProof(label, overlay, videoRect, activeCode) {
+    const row = label.parentElement, wrapper = row?.parentElement, pane = wrapper?.parentElement;
+    if (!row?.matches("div:not([role])") || !wrapper?.matches("div:not([role])") ||
+        row.children.length !== 1 || wrapper.children.length !== 1 ||
+        labelText(wrapper.textContent) !== labelText(label.textContent) ||
+        !pane?.matches("div:not([role])") || !overlay.contains(pane) ||
+        pane.children.length < 4 || pane.children.length > 7 || pane.lastElementChild !== wrapper) return null;
+    const translation = wrapper.previousElementSibling;
+    const caption = translation?.previousElementSibling;
+    const author = caption?.previousElementSibling;
+    if (!compactPresentationButton(translation) || translation.querySelector("a[href], video") ||
+        !caption || !author || (!compactPresentationButton(caption) &&
+          (!caption.matches("div:not([role])") || !caption.querySelector("span[dir],div[dir]")))) return null;
+    // Confirm the byline separately, even if the caption contains @mentions.
+    const choices = [...author.querySelectorAll('a[href]')].filter(link =>
+      link.origin === location.origin && /^\/[A-Za-z0-9._]+\/reels\/?$/.test(link.pathname) && link.querySelector("img"));
+    if (choices.length !== 1) return null;
+    const profile = choices[0], a = displayedProfile(profile, true);
+    if (!a || !visibleAdText(profile, overlay)) return null;
+    const follow = [...author.querySelectorAll('button, [role="button"]')].filter(el =>
+      FOLLOW_CONTROL_NAMES.has(labelText(el.textContent || el.getAttribute("aria-label"))) &&
+      !profile.contains(el) && !el.contains(profile) && !el.disabled &&
+      el.getAttribute("aria-disabled") !== "true" && visibleAdText(el, overlay));
+    if (follow.length !== 1) return null;
+    const f = follow[0].getBoundingClientRect(), l = label.getBoundingClientRect();
+    if (Math.abs((f.top + f.bottom - a.top - a.bottom) / 2) > 30 ||
+        a.left < videoRect.left - 32 || a.left > videoRect.right - 20 ||
+        a.top < videoRect.top + videoRect.height * 0.38 || a.bottom > videoRect.bottom + 100 ||
+        l.left < videoRect.left - 32 || l.left > videoRect.right || l.top < a.bottom - 3 ||
+        l.bottom > videoRect.bottom + 125 || l.top - a.bottom > Math.min(325, videoRect.height * 0.56)) return null;
+    if (!compactDisclosureLeaf(label, overlay)) return null;
+    for (const link of overlay.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"]')) {
+      const code = reelCodeFromUrlLike(link.href);
+      if (code && code !== activeCode) return null;
+    }
+    return { text: labelText(label.textContent), pane, badge: label, action: follow[0], method: "Compact video footer badge" };
+  }
+
+  function compactSponsoredLabel(reel, trace = null) {
+    const video = reel?.video;
+    if (!video || document.hidden || !isReelsPage() || !(reel.visibility?.ratio >= 0.56)) return null;
+    const v = video.getBoundingClientRect();
+    if (v.height < 270 || v.width > 620 || v.width > v.height * 0.94) return null;
+    let scope = video.parentElement;
+    // The compact overlay can be about eight ancestors away from its own
+    // video. Never cross the feed boundary or another mounted video.
+    for (let depth = 1; scope && depth <= 11; depth++, scope = scope.parentElement) {
+      if (scope.matches(SIDE_PANE_BOUNDARY) || scope.querySelectorAll("video").length !== 1) break;
+      const overlays = new Set([...scope.querySelectorAll('div[role="slider"][aria-valuemin][aria-valuemax]')]
+        .map(slider => slider.parentElement)
+        .filter(el => el?.matches('div[role="button"][tabindex="0"]:not([aria-disabled="true"])') &&
+          el.parentElement?.matches('div[role="presentation"]') && !el.contains(video) &&
+          !el.closest(AD_EXCLUDED_REGION) && !el.querySelector("video")));
+      if (!overlays.size) continue;
+      if (overlays.size !== 1) return null;
+      const overlay = overlays.values().next().value;
+      if (overlay.querySelectorAll("*").length > 180) return null;
+      const candidates = [...overlay.querySelectorAll('span[dir="auto"]')].filter(label =>
+        !label.children.length && AD_LABELS.has(labelText(label.textContent)) &&
+        label.closest(AD_CONTROL_SELECTOR) === overlay);
+      if (candidates.length !== 1) {
+        trace?.note("Compact", "No unique standalone disclosure inside the active video overlay");
+        return null;
+      }
+      const result = compactFooterProof(candidates[0], overlay, v, reel.code || currentReelCode());
+      trace?.note("Compact", result ? "Separate disclosure and author verified in the active video overlay" :
+        "Standalone disclosure found, but compact footer or author proof failed");
+      return ownAdEvidence(reel, result, trace);
+    }
+    return null;
+  }
+
   function ownAdEvidence(reel, result, trace = null) {
     if (!result) return null;
     const anchor = reelAnchor(reel), identity = `${reel.id}|${reel.src}`;
@@ -1313,7 +1402,7 @@
 
   function sponsoredLabel(reel) {
     if (reel?.kind === "static-ad") return reel.evidence || null;
-    const found = localSponsoredLabel(reel);
+    const found = localSponsoredLabel(reel) || compactSponsoredLabel(reel);
     if (found) {
       adProbe.method = found.method;
       return found;
@@ -1419,7 +1508,7 @@
         this.note(kind, `${token} • ${adDiagnosticTag(element)} • ${adDiagnosticRect(rect)}`);
       },
     };
-    const local = localSponsoredLabel(reel, trace);
+    const local = localSponsoredLabel(reel, trace) || compactSponsoredLabel(reel, trace);
     const side = local ? null : ownAdEvidence(reel, sidePaneAdLabel(reel, trace), trace);
     const match = local || side;
     const method = match && (reel.video ? match.method : "Static badge + CTA");
